@@ -1,0 +1,9 @@
+window, dialog, .background { background-color: #ead8ba; color: #241409; }
+headerbar, .titlebar { background: linear-gradient(to bottom, #3b281a, #281a11); color: #f7ead4; border-bottom: 1px solid #7d5636; }
+popover.background, popover > contents { background-color: #261910; color: #f7ead4; border: 1px solid #7d5636; border-radius: 10px; }
+button { background: linear-gradient(to bottom, #fffdf7, #e2c69b); color: #241409; border: 1px solid #8c6239; border-radius: 8px; }
+button:hover { border-color: #e38b29; }
+button:checked, button.suggested-action { background: linear-gradient(to bottom, #5c8249, #3f5e31); color: #ffffff; border-color: #283d1f; }
+button.destructive-action { background: linear-gradient(to bottom, #cf5b3e, #a33b22); color: #ffffff; border-color: #732411; }
+entry { background-color: #fffdf8; color: #241409; border: 1px solid #8c6239; border-radius: 8px; }
+switch:checked { background-color: #5c8249; }

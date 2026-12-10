@@ -1,0 +1,34 @@
+! Cream-Paper Openbox theme
+window.active.title.bg: Solid Flat
+window.active.title.bg.color: #efe2cc
+window.inactive.title.bg: Solid Flat
+window.inactive.title.bg.color: #e6d6bc
+
+window.active.label.bg: Parentrelative
+window.active.label.text.color: #2d1b0c
+window.inactive.label.bg: Parentrelative
+window.inactive.label.text.color: #6b5844
+
+window.active.button.unpressed.bg: Parentrelative
+window.active.button.unpressed.image.color: #2d1b0c
+window.active.button.pressed.bg: Solid Flat
+window.active.button.pressed.bg.color: #bd762b
+window.active.button.pressed.image.color: #fffdf9
+window.active.button.hover.bg: Solid Flat
+window.active.button.hover.bg.color: #df9c4f
+window.active.button.hover.image.color: #2d1b0c
+
+window.inactive.button.unpressed.bg: Parentrelative
+window.inactive.button.unpressed.image.color: #6b5844
+window.inactive.button.hover.bg: Solid Flat
+window.inactive.button.hover.bg.color: #d9c7ad
+window.inactive.button.hover.image.color: #2d1b0c
+
+window.active.border.color: #c8b08c
+window.inactive.border.color: #d6c3a5
+border.width: 2
+padding.width: 5
+padding.height: 4
+window.handle.width: 3
+window.client.padding.width: 0
+window.client.padding.height: 0

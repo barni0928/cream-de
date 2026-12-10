@@ -1,0 +1,226 @@
+#!/usr/bin/env python3
+import os
+import shutil
+import subprocess
+import sys
+import gi
+
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk, GLib, Pango
+
+sys.path.insert(0, "/usr/lib/cream-suite")
+try:
+    from cream_theme import apply_cream_style
+except Exception:
+    def apply_cream_style(_w):
+        pass
+
+
+class CreamVideoWindow(Gtk.Window):
+    def __init__(self, start_file=None):
+        super().__init__(title="Cream Video — Видеоплеер")
+        self.set_default_size(860, 540)
+        self.set_icon_name("video-x-generic")
+        apply_cream_style(self)
+
+        self.playlist = []
+        self.cur_idx = -1
+        self.proc = None
+        self._watch_tid = None
+        self._closing = False
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        root.set_border_width(12)
+        self.add(root)
+
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        hdr.get_style_context().add_class("cream-header-card")
+        t = Gtk.Label(label="🎬 Cream Video", xalign=0)
+        t.get_style_context().add_class("cream-title")
+        open_b = Gtk.Button(label="Открыть видео...")
+        open_b.get_style_context().add_class("cream-btn")
+        open_b.get_style_context().add_class("accent")
+        open_b.connect("clicked", self.on_open_files)
+        hdr.pack_start(t, True, True, 0)
+        hdr.pack_end(open_b, False, False, 0)
+        root.pack_start(hdr, False, False, 0)
+
+        mid = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        root.pack_start(mid, True, True, 0)
+
+        pl_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        pl_card.set_size_request(260, -1)
+        pl_card.get_style_context().add_class("cream-sidebar")
+        pl_lbl = Gtk.Label(label="Очередь воспроизведения", xalign=0)
+        pl_lbl.get_style_context().add_class("cream-title")
+        pl_card.pack_start(pl_lbl, False, False, 0)
+
+        sc = Gtk.ScrolledWindow()
+        sc.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.listbox = Gtk.ListBox()
+        self.listbox.connect("row-activated", lambda _lb, r: self.play_index(getattr(r, "_idx", 0)))
+        sc.add(self.listbox)
+        pl_card.pack_start(sc, True, True, 0)
+        mid.pack_start(pl_card, False, False, 0)
+
+        stage = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        stage.get_style_context().add_class("cream-card")
+
+        self.now_lbl = Gtk.Label(label="Выберите видеофайл", xalign=0)
+        self.now_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        self.now_lbl.get_style_context().add_class("cream-title")
+
+        self.info_lbl = Gtk.Label(label="Поддерживаются MP4, MKV, WEBM, AVI, MOV", xalign=0)
+        self.info_lbl.set_line_wrap(True)
+        self.info_lbl.get_style_context().add_class("cream-subtitle")
+
+        stage.pack_start(self.now_lbl, False, False, 0)
+        stage.pack_start(self.info_lbl, False, False, 0)
+        stage.pack_start(Gtk.Box(), True, True, 0)
+
+        ctrl = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        for lbl, cb in [
+            ("⏮ Предыдущее", lambda _b: self.play_offset(-1)),
+            ("▶ Воспроизвести", lambda _b: self.play_index(max(0, self.cur_idx))),
+            ("⏭ Следующее", lambda _b: self.play_offset(1)),
+            ("⏹ Остановить", lambda _b: self.stop_player()),
+        ]:
+            b = Gtk.Button(label=lbl)
+            b.get_style_context().add_class("cream-btn")
+            if "Воспроизвести" in lbl:
+                b.get_style_context().add_class("accent")
+            b.connect("clicked", cb)
+            ctrl.pack_start(b, True, True, 0)
+        stage.pack_end(ctrl, False, False, 0)
+        mid.pack_start(stage, True, True, 0)
+
+        if start_file:
+            abs_p = os.path.abspath(start_file)
+            if os.path.isfile(abs_p):
+                self.add_files([abs_p])
+                self.play_index(0)
+            else:
+                self.info_lbl.set_text(f"Файл не найден: {start_file}")
+
+    def _refresh_playlist_ui(self):
+        for ch in self.listbox.get_children():
+            self.listbox.remove(ch)
+        for idx, p in enumerate(self.playlist):
+            row = Gtk.ListBoxRow()
+            lbl = Gtk.Label(label=f"{'▶ ' if idx == self.cur_idx else ''}{os.path.basename(p)}", xalign=0)
+            lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            lbl.set_margin_top(6)
+            lbl.set_margin_bottom(6)
+            lbl.set_margin_start(6)
+            row.add(lbl)
+            row._idx = idx
+            self.listbox.add(row)
+        self.listbox.show_all()
+
+    def add_files(self, paths):
+        added = False
+        for p in paths:
+            if p and os.path.isfile(p) and p not in self.playlist:
+                self.playlist.append(p)
+                added = True
+        if added or not self.playlist:
+            self._refresh_playlist_ui()
+
+    def on_open_files(self, _b):
+        dlg = Gtk.FileChooserDialog(title="Открыть видео", transient_for=self, action=Gtk.FileChooserAction.OPEN)
+        dlg.set_select_multiple(True)
+        dlg.add_buttons("Отмена", Gtk.ResponseType.CANCEL, "Открыть", Gtk.ResponseType.OK)
+        resp = dlg.run()
+        files = dlg.get_filenames() if resp == Gtk.ResponseType.OK else []
+        dlg.destroy()
+        if files:
+            prev_len = len(self.playlist)
+            self.add_files(files)
+            target_idx = prev_len if prev_len < len(self.playlist) else 0
+            self.play_index(target_idx)
+
+    def play_offset(self, d):
+        if self.playlist:
+            self.play_index((max(0, self.cur_idx) + d) % len(self.playlist))
+
+    def _clear_watcher(self):
+        if self._watch_tid:
+            GLib.source_remove(self._watch_tid)
+            self._watch_tid = None
+
+    def stop_player(self, update_label=True):
+        self._clear_watcher()
+        if self.proc is not None:
+            if self.proc.poll() is None:
+                try:
+                    self.proc.terminate()
+                    self.proc.wait(timeout=1.5)
+                except subprocess.TimeoutExpired:
+                    try:
+                        self.proc.kill()
+                    except Exception:
+                        pass
+                except Exception:
+                    pass
+            self.proc = None
+        if update_label and not self._closing:
+            self.info_lbl.set_text("Остановлено")
+
+    def _poll_process(self):
+        if self._closing or self.proc is None:
+            self._watch_tid = None
+            return False
+        rc = self.proc.poll()
+        if rc is None:
+            return True
+        self.proc = None
+        self._watch_tid = None
+        if rc == 0:
+            self.info_lbl.set_text("Воспроизведение завершено")
+        else:
+            self.info_lbl.set_text(f"Плеер завершился с кодом {rc}")
+        return False
+
+    def play_index(self, idx):
+        if not (0 <= idx < len(self.playlist)):
+            return
+        self.stop_player(update_label=False)
+        self.cur_idx = idx
+        path = self.playlist[idx]
+        self.now_lbl.set_text(os.path.basename(path))
+        self._refresh_playlist_ui()
+
+        if not os.path.isfile(path):
+            self.info_lbl.set_text(f"Файл недоступен: {path}")
+            return
+
+        backend = next((c for c in ("mpv", "vlc", "ffplay", "xdg-open") if shutil.which(c)), None)
+        if not backend:
+            self.info_lbl.set_text("Установите mpv, vlc или ffmpeg (ffplay)")
+            return
+
+        args = [backend, "-autoexit", path] if backend == "ffplay" else [backend, path]
+        try:
+            self.proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self.info_lbl.set_text(f"Запущено через {backend}: {path}")
+            self._watch_tid = GLib.timeout_add(500, self._poll_process)
+        except Exception as exc:
+            self.proc = None
+            self.info_lbl.set_text(f"Ошибка запуска {backend}: {exc}")
+
+    def close_cleanup(self):
+        self._closing = True
+        self.stop_player(update_label=False)
+        Gtk.main_quit()
+
+
+if __name__ == "__main__":
+    arg_file = None
+    for a in sys.argv[1:]:
+        if not a.startswith("-"):
+            arg_file = a
+            break
+    win = CreamVideoWindow(start_file=arg_file)
+    win.connect("destroy", lambda _w: win.close_cleanup())
+    win.show_all()
+    Gtk.main()

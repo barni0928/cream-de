@@ -1,0 +1,90 @@
+@define-color theme_bg_color #f4ead8;
+@define-color theme_fg_color #2d1b0c;
+@define-color theme_base_color #fffdf9;
+@define-color theme_text_color #2d1b0c;
+@define-color theme_selected_bg_color #cf883c;
+@define-color theme_selected_fg_color #ffffff;
+@define-color borders #bfa382;
+
+* { color: #2d1b0c; outline-color: #cf883c; }
+window:not(.desktop-root):not(.transparent-win):not(.overlay-backdrop):not(.drawer-fullscreen-dark),
+dialog, messagedialog, .background:not(.desktop-root):not(.transparent-win):not(.overlay-backdrop):not(.drawer-fullscreen-dark),
+paned, stack, scrolledwindow, frame {
+    background-color: #f4ead8; color: #2d1b0c;
+}
+window.desktop-root, window.transparent-win, .desktop-root viewport, .desktop-root box, .desktop-root stack, .transparent-win box, .transparent-win stack {
+    background-color: transparent; background-image: none;
+}
+headerbar, .titlebar, menubar, toolbar {
+    background: linear-gradient(to bottom, #fffdf9, #efe0c9);
+    color: #2d1b0c; border-bottom: 1px solid #bfa382;
+    box-shadow: inset 0 1px 0 rgba(255,255,255,0.9);
+}
+menu, .menu, popover, popover.background {
+    background-color: #fffdf9; color: #2d1b0c; border: 1px solid #bfa382; border-radius: 0; box-shadow: none;
+}
+menu > window, .menu > window, popover.background > window, .csd .popup decoration {
+    background-color: transparent; border-radius: 0; box-shadow: none;
+}
+window.popup, .popup, window.popup > *, .popup > * {
+    background-color: transparent; background-image: none; border-radius: 0; box-shadow: none;
+}
+menuitem, modelbutton {
+    color: #2d1b0c; background-color: transparent; padding: 5px 10px; border-radius: 7px;
+    border: 1px solid transparent;
+}
+menuitem label, modelbutton label, menuitem box, modelbutton box {
+    background-color: transparent; background-image: none;
+}
+menuitem:hover, modelbutton:hover {
+    background: linear-gradient(to bottom, #edd8ba, #e2c59c);
+    color: #2d1b0c;
+    border: 1px solid #b5946e;
+}
+menuitem:hover label, modelbutton:hover label {
+    background-color: transparent;
+    color: #2d1b0c;
+}
+button:not(.flat-reset):not(.dock-icon-btn):not(.dark-pill),
+togglebutton:not(.flat-reset) {
+    background: linear-gradient(to bottom, #fffaf0, #e5d0b1); color: #2d1b0c;
+    border: 1px solid #b5946e; border-top-color: #ffffff; border-radius: 0;
+}
+button label, togglebutton label { background: transparent; border: none; }
+button:not(.flat-reset):not(.dock-icon-btn):not(.dark-pill):hover {
+    background: linear-gradient(to bottom, #ffffff, #edd8ba); border-color: #c9853b;
+}
+button:checked, togglebutton:checked {
+    background: linear-gradient(to bottom, #df9c4f, #bd762b); border-color: #8f5316; color: #ffffff;
+}
+button:checked label, togglebutton:checked label { color: #ffffff; }
+entry, textview text, treeview.view, iconview { background-color: #fffdf9; color: #2d1b0c; }
+treeview.view:selected, treeview.view:selected label, *:selected, *:selected label {
+    background-color: #cf883c; color: #ffffff;
+}
+notebook > header { background-color: #ebdcc4; border-bottom: 1px solid #bfa382; }
+notebook > header > tabs > tab { background-color: #f4ead8; color: #2d1b0c; border: 1px solid #bfa382; padding: 4px 10px; }
+notebook > header > tabs > tab:checked { background-color: #fffdf9; font-weight: bold; }
+scale trough, progressbar trough { background-color: #e4d2b7; border: 1px solid #bfa382; border-radius: 0; min-height: 10px; }
+scale highlight, progressbar progress { background: linear-gradient(to right, #df9c4f, #bd762b); border-radius: 0; }
+scrollbar trough { background-color: #ebdcc4; }
+scrollbar slider { background-color: #bfa382; border-radius: 0; min-width: 8px; min-height: 8px; }
+
+menu, .menu, menu > *, .menu > * {
+    border-radius: 0;
+}
+window.popup, .popup {
+    background: transparent;
+    border: none;
+    box-shadow: none;
+}
+
+
+button.edit-btn:checked, togglebutton.edit-btn:checked {
+    background: linear-gradient(to bottom, #7a4212, #4d2607);
+    border-color: #2d1403;
+    color: #fffaf0;
+}
+button.edit-btn:checked label, togglebutton.edit-btn:checked label {
+    color: #fffaf0;
+}

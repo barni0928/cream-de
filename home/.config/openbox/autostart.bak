@@ -1,0 +1,2 @@
+(pgrep -f "polkit.*agent|lxpolkit" >/dev/null || /usr/libexec/polkit-mate-authentication-agent-1) &
+(pgrep -x picom >/dev/null || picom --backend xrender --vsync -b) &

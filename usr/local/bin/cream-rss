@@ -1,0 +1,239 @@
+#!/usr/bin/env python3
+import html
+import os
+import re
+import subprocess
+import sys
+import threading
+import urllib.request
+import xml.etree.ElementTree as ET
+import gi
+
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk, GLib
+
+sys.path.insert(0, "/usr/lib/cream-suite")
+from cream_theme import apply_cream_style, safe_read_json, atomic_write_json
+
+CFG = os.path.expanduser("~/.config/tablet-bevel-shell/rss-feeds.json")
+DEFAULT_FEEDS = [
+    {"name": "OpenNet Новости", "url": "https://www.opennet.ru/opennews/opennews_all.rss"},
+    {"name": "Arch Linux News", "url": "https://archlinux.org/feeds/news/"},
+    {"name": "Habr — Разработка", "url": "https://habr.com/ru/rss/flows/develop/articles/?fl=ru"},
+]
+
+
+def _strip_html(raw: str) -> str:
+    txt = re.sub(r"<[^>]+>", " ", raw or "")
+    txt = html.unescape(txt)
+    return re.sub(r"\s+", " ", txt).strip()
+
+
+class CreamRssWindow(Gtk.Window):
+    def __init__(self):
+        super().__init__(title="Cream RSS — Лента новостей")
+        self.set_default_size(920, 580)
+        self.set_icon_name("internet-news-reader")
+        apply_cream_style(self)
+        loaded = safe_read_json(CFG, None)
+        self.feeds = loaded if (isinstance(loaded, list) and loaded) else list(DEFAULT_FEEDS)
+        self.articles = []
+        self.cur_link = ""
+        self.destroyed = False
+        self._feed_req_id = 0
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        root.set_border_width(12)
+        self.add(root)
+
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        hdr.get_style_context().add_class("cream-header-card")
+        t = Gtk.Label(label="Cream RSS", xalign=0)
+        t.get_style_context().add_class("cream-title")
+        self.url_entry = Gtk.Entry()
+        self.url_entry.get_style_context().add_class("cream-entry")
+        self.url_entry.set_placeholder_text("Ссылка на RSS/Atom ленту...")
+        self.url_entry.set_size_request(300, -1)
+        self.url_entry.connect("activate", self.on_add_feed)
+        add_b = Gtk.Button(label="+ Лента")
+        add_b.get_style_context().add_class("cream-btn")
+        add_b.get_style_context().add_class("accent")
+        add_b.connect("clicked", self.on_add_feed)
+        ref_b = Gtk.Button(label="↻ Обновить")
+        ref_b.get_style_context().add_class("cream-btn")
+        ref_b.connect("clicked", lambda _b: self.on_feed_selected(self.feed_box, self.feed_box.get_selected_row()))
+
+        hdr.pack_start(t, True, True, 0)
+        hdr.pack_end(add_b, False, False, 0)
+        hdr.pack_end(self.url_entry, False, False, 0)
+        hdr.pack_end(ref_b, False, False, 0)
+        root.pack_start(hdr, False, False, 0)
+
+        mid = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        root.pack_start(mid, True, True, 0)
+
+        side = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        side.set_size_request(220, -1)
+        side.get_style_context().add_class("cream-sidebar")
+        self.feed_box = Gtk.ListBox()
+        self.feed_box.connect("row-selected", self.on_feed_selected)
+        side.pack_start(self.feed_box, True, True, 0)
+        del_f = Gtk.Button(label="Удалить ленту")
+        del_f.get_style_context().add_class("cream-btn")
+        del_f.connect("clicked", self.on_del_feed)
+        side.pack_end(del_f, False, False, 0)
+        mid.pack_start(side, False, False, 0)
+
+        right = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        right.get_style_context().add_class("cream-card")
+        sc_list = Gtk.ScrolledWindow()
+        sc_list.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        sc_list.set_size_request(-1, 220)
+        self.art_box = Gtk.ListBox()
+        self.art_box.connect("row-selected", self.on_article_selected)
+        sc_list.add(self.art_box)
+        right.pack_start(sc_list, False, False, 0)
+
+        sc_body = Gtk.ScrolledWindow()
+        sc_body.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+        self.body_tv = Gtk.TextView()
+        self.body_tv.get_style_context().add_class("cream-textview")
+        self.body_tv.set_editable(False)
+        self.body_tv.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        sc_body.add(self.body_tv)
+        right.pack_start(sc_body, True, True, 0)
+
+        open_b = Gtk.Button(label="Открыть статью в браузере")
+        open_b.get_style_context().add_class("cream-btn")
+        open_b.set_halign(Gtk.Align.START)
+        open_b.connect("clicked", lambda _b: self.cur_link and subprocess.Popen(["xdg-open", self.cur_link]))
+        right.pack_end(open_b, False, False, 0)
+        mid.pack_start(right, True, True, 0)
+
+        self.connect("destroy", lambda _w: setattr(self, "destroyed", True))
+        self.rebuild_feeds()
+
+    def rebuild_feeds(self):
+        for ch in self.feed_box.get_children():
+            self.feed_box.remove(ch)
+        first = None
+        for f in self.feeds:
+            row = Gtk.ListBoxRow()
+            lbl = Gtk.Label(label=f.get("name", f.get("url")), xalign=0)
+            lbl.set_margin_top(6)
+            lbl.set_margin_bottom(6)
+            lbl.set_margin_start(6)
+            row.add(lbl)
+            row._url = f.get("url", "")
+            self.feed_box.add(row)
+            if first is None:
+                first = row
+        self.feed_box.show_all()
+        if first:
+            self.feed_box.select_row(first)
+
+    def on_add_feed(self, _b):
+        url = self.url_entry.get_text().strip()
+        if url:
+            if "://" not in url:
+                url = "https://" + url
+            parts = url.split("/")
+            name = parts[2] if len(parts) > 2 else url
+            self.feeds.append({"name": name, "url": url})
+            atomic_write_json(CFG, self.feeds)
+            self.url_entry.set_text("")
+            self.rebuild_feeds()
+
+    def on_del_feed(self, _b):
+        row = self.feed_box.get_selected_row()
+        if row and len(self.feeds) > 1:
+            self.feeds.pop(row.get_index())
+            atomic_write_json(CFG, self.feeds)
+            self.rebuild_feeds()
+
+    def on_feed_selected(self, _lb, row):
+        if not row:
+            return
+        url = getattr(row, "_url", "")
+        if not url:
+            return
+        self._feed_req_id += 1
+        req_id = self._feed_req_id
+        for ch in self.art_box.get_children():
+            self.art_box.remove(ch)
+        self.body_tv.get_buffer().set_text("Загрузка ленты...")
+
+        def _worker():
+            parsed = []
+            err_msg = None
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": "CreamRSS/1.0"})
+                raw_xml = urllib.request.urlopen(req, timeout=12).read()
+                root = ET.fromstring(raw_xml)
+                for item in root.findall(".//item")[:40]:
+                    title = (item.findtext("title") or "Без заголовка").strip()
+                    link = (item.findtext("link") or "").strip()
+                    desc = _strip_html(item.findtext("description") or "")
+                    parsed.append({"title": title, "link": link, "body": desc or title})
+                if not parsed:
+                    for entry in root.findall(".//{http://www.w3.org/2005/Atom}entry")[:40]:
+                        title = (entry.findtext("{http://www.w3.org/2005/Atom}title") or "Без заголовка").strip()
+                        link_el = entry.find("{http://www.w3.org/2005/Atom}link")
+                        link = link_el.attrib.get("href", "") if link_el is not None else ""
+                        summary = _strip_html(
+                            entry.findtext("{http://www.w3.org/2005/Atom}summary")
+                            or entry.findtext("{http://www.w3.org/2005/Atom}content")
+                            or ""
+                        )
+                        parsed.append({"title": title, "link": link, "body": summary or title})
+            except Exception as exc:
+                err_msg = f"Не удалось загрузить ленту:\n{exc}"
+
+            def _apply():
+                if self.destroyed or req_id != self._feed_req_id:
+                    return False
+                self.articles = parsed
+                for ch in self.art_box.get_children():
+                    self.art_box.remove(ch)
+                if err_msg:
+                    self.body_tv.get_buffer().set_text(err_msg)
+                    return False
+                first_art = None
+                for idx, art in enumerate(parsed):
+                    r = Gtk.ListBoxRow()
+                    l = Gtk.Label(label=art["title"], xalign=0)
+                    l.set_ellipsize(3)
+                    l.set_margin_top(4)
+                    l.set_margin_bottom(4)
+                    l.set_margin_start(6)
+                    r.add(l)
+                    r._idx = idx
+                    self.art_box.add(r)
+                    if first_art is None:
+                        first_art = r
+                self.art_box.show_all()
+                if first_art:
+                    self.art_box.select_row(first_art)
+                else:
+                    self.body_tv.get_buffer().set_text("В ленте нет записей.")
+                return False
+
+            GLib.idle_add(_apply)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def on_article_selected(self, _lb, row):
+        if not row:
+            return
+        idx = getattr(row, "_idx", -1)
+        if 0 <= idx < len(self.articles):
+            art = self.articles[idx]
+            self.cur_link = art.get("link", "")
+            self.body_tv.get_buffer().set_text(f"{art['title']}\n\n{art['body']}")
+
+
+if __name__ == "__main__":
+    win = CreamRssWindow()
+    win.connect("destroy", Gtk.main_quit)
+    win.show_all()
+    Gtk.main()

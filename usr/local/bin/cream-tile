@@ -1,0 +1,37 @@
+#!/usr/bin/env python3
+"""Тайлинг активного окна (левая/правая половина, четверти, разворачивание) для Openbox."""
+import subprocess
+import sys
+
+
+def get_workarea():
+    out = subprocess.check_output(["xprop", "-root", "_NET_WORKAREA"], text=True)
+    # _NET_WORKAREA(CARDINAL) = x, y, w, h, ...
+    nums = [int(x.strip()) for x in out.split("=", 1)[1].split(",")[:4]]
+    return nums[0], nums[1], nums[2], nums[3]
+
+
+def tile(mode):
+    x, y, w, h = get_workarea()
+    hw = w // 2
+    hh = h // 2
+    geom = {
+        "left": (x, y, hw, h),
+        "right": (x + hw, y, w - hw, h),
+        "top": (x, y, w, hh),
+        "bottom": (x, y + hh, w, h - hh),
+        "top-left": (x, y, hw, hh),
+        "top-right": (x + hw, y, w - hw, hh),
+        "bottom-left": (x, y + hh, hw, h - hh),
+        "bottom-right": (x + hw, y + hh, w - hw, h - hh),
+        "max": (x, y, w, h),
+    }.get(mode)
+    if not geom:
+        return
+    subprocess.run(["wmctrl", "-r", ":ACTIVE:", "-b", "remove,maximized_vert,maximized_horz"], check=False)
+    gx, gy, gw, gh = geom
+    subprocess.run(["wmctrl", "-r", ":ACTIVE:", "-e", f"0,{gx},{gy},{gw},{gh}"], check=False)
+
+
+if __name__ == "__main__":
+    tile(sys.argv[1] if len(sys.argv) > 1 else "max")

@@ -1,0 +1,354 @@
+/* Cream-Paper Tactile Beveled Theme for tablet-bevel-shell */
+
+{
+font-family: "Inter", "Noto Sans", "DejaVu Sans", sans-serif;
+}
+
+window, .background {
+background-color: #f4ead8;
+color: #2d1b0c;
+}
+
+window.transparent-win,
+window.transparent-win.background,
+window.desktop-root {
+background-color: transparent;
+background-image: none;
+}
+
+.flat-reset {
+background: transparent;
+background-image: none;
+border: none;
+box-shadow: none;
+padding: 0;
+}
+
+/* Верхняя статус-панель */
+.tablet-status-bar {
+background: linear-gradient(to bottom, rgba(255, 253, 249, 0.94), rgba(239, 226, 204, 0.92));
+border-bottom: 1px solid #bfa382;
+box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.9), 0 2px 8px rgba(45, 27, 12, 0.14);
+padding: 3px 10px;
+}
+
+.status-text {
+color: #2d1b0c;
+font-size: 12px;
+font-weight: 600;
+}
+
+.status-chip {
+background: linear-gradient(to bottom, #fffdf9, #e7d4b7);
+color: #2d1b0c;
+border: 1px solid #b5946e;
+border-top-color: #ffffff;
+border-radius: 9px;
+padding: 2px 8px;
+font-size: 11.5px;
+font-weight: 600;
+box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.85), 0 1px 2px rgba(45, 27, 12, 0.12);
+}
+
+.status-chip:hover {
+background: linear-gradient(to bottom, #ffffff, #efe0c6);
+border-color: #c9853b;
+}
+
+.status-chip.edit-btn:checked {
+background: linear-gradient(to bottom, #df9c4f, #bd762b);
+border-color: #8f5316;
+color: #ffffff;
+}
+
+entry.topbar-search-entry {
+background-color: rgba(255, 253, 249, 0.92);
+color: #2d1b0c;
+border: 1px solid #b5946e;
+border-radius: 9px;
+padding: 1px 8px;
+min-height: 22px;
+font-size: 11.5px;
+}
+
+/* Нижний док и навигация Android-стиля */
+.tablet-bottom-container {
+background: linear-gradient(to bottom, rgba(255, 252, 246, 0.92), rgba(235, 220, 196, 0.92));
+border: 1px solid #bfa382;
+border-top-color: #ffffff;
+border-radius: 22px;
+padding: 7px 14px;
+box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.95), 0 6px 20px rgba(45, 27, 12, 0.24);
+}
+
+.dock-icon-btn {
+background: linear-gradient(to bottom, #fffdf9, #ead8bc);
+border: 1px solid #bfa382;
+border-top-color: #ffffff;
+border-radius: 14px;
+padding: 6px;
+box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.92), 0 2px 5px rgba(45, 27, 12, 0.15);
+}
+
+.dock-icon-btn:hover {
+background: linear-gradient(to bottom, #ffffff, #f2e4cc);
+border-color: #c9853b;
+}
+
+.dock-dot-active {
+background-color: #bd762b;
+border-radius: 99px;
+}
+
+.dock-dot-inactive {
+background-color: transparent;
+}
+
+.android-nav-btn {
+background: linear-gradient(to bottom, #fffaf0, #e5d0b1);
+color: #2d1b0c;
+border: 1px solid #b5946e;
+border-top-color: #ffffff;
+border-radius: 12px;
+padding: 2px 18px;
+min-height: 24px;
+font-size: 13px;
+font-weight: bold;
+box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.9), 0 1px 3px rgba(45, 27, 12, 0.14);
+}
+
+.android-nav-btn:hover {
+background: linear-gradient(to bottom, #ffffff, #edd8ba);
+border-color: #c9853b;
+}
+
+/* Плитки рабочего стола и папки */
+.app-tile {
+padding: 4px;
+border-radius: 16px;
+}
+
+.icon-squircle {
+background: linear-gradient(to bottom, #fffdf9, #ead8bc);
+border: 1px solid #bfa382;
+border-top-color: #ffffff;
+border-radius: 18px;
+padding: 10px;
+box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.95), 0 4px 10px rgba(45, 27, 12, 0.20);
+}
+
+.app-tile:hover .icon-squircle {
+background: linear-gradient(to bottom, #ffffff, #f3e4cb);
+border-color: #c9853b;
+}
+
+.app-tile-label {
+color: #fffdf9;
+font-size: 12px;
+font-weight: 700;
+text-shadow: 0 1px 3px rgba(20, 12, 5, 0.92), 0 0 8px rgba(20, 12, 5, 0.75);
+}
+
+.folder-badge {
+background-color: #bd762b;
+color: #ffffff;
+border-radius: 99px;
+padding: 1px 6px;
+font-size: 10px;
+font-weight: bold;
+}
+
+.drop-target-hover {
+background-color: rgba(223, 156, 79, 0.28);
+border: 1px dashed #df9c4f;
+border-radius: 16px;
+}
+
+/* Виджеты и карточки */
+.shell-widget-card,
+.tablet-widget-card,
+.card {
+background: linear-gradient(to bottom, rgba(255, 253, 249, 0.95), rgba(243, 231, 211, 0.93));
+color: #2d1b0c;
+border: 1px solid #bfa382;
+border-top-color: #ffffff;
+border-radius: 18px;
+padding: 12px 14px;
+box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.95), 0 4px 14px rgba(45, 27, 12, 0.16);
+}
+
+.widget-resizing-active {
+border: 2px solid #bd762b;
+}
+
+.widget-edit-toolbar {
+background-color: rgba(244, 234, 216, 0.92);
+border: 1px solid #bfa382;
+border-radius: 10px;
+padding: 2px 4px;
+}
+
+.widget-resize-grip {
+color: #8f5316;
+font-size: 14px;
+padding: 2px 6px;
+}
+
+.title-xl {
+font-size: 34px;
+font-weight: 800;
+color: #2d1b0c;
+}
+
+.title-md {
+font-size: 15px;
+font-weight: 700;
+color: #2d1b0c;
+}
+
+.title-bold {
+font-size: 14px;
+font-weight: 700;
+color: #2d1b0c;
+}
+
+.sub-mute, .meta-label {
+font-size: 12px;
+color: #6b5844;
+}
+
+/* Выпуклые кнопки (Bevel Pill) */
+button.bevel-pill, togglebutton.bevel-pill {
+background: linear-gradient(to bottom, #fffaf0, #e5d0b1);
+color: #2d1b0c;
+border: 1px solid #b5946e;
+border-top-color: #ffffff;
+border-radius: 11px;
+padding: 5px 12px;
+font-size: 12px;
+font-weight: 700;
+box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.9), 0 2px 4px rgba(45, 27, 12, 0.14);
+}
+
+button.bevel-pill:hover, togglebutton.bevel-pill:hover {
+background: linear-gradient(to bottom, #ffffff, #edd8ba);
+border-color: #c9853b;
+}
+
+/* Индикаторы страниц */
+.page-dot {
+background-color: rgba(255, 253, 249, 0.55);
+border: 1px solid rgba(45, 27, 12, 0.35);
+border-radius: 99px;
+min-width: 8px;
+min-height: 8px;
+}
+
+.page-dot-active {
+background-color: #df9c4f;
+border: 1px solid #8f5316;
+border-radius: 99px;
+min-width: 22px;
+min-height: 8px;
+}
+
+/* Оверлеи: App Drawer и Recents */
+window.overlay-backdrop,
+window.drawer-fullscreen-dark {
+background-color: rgba(34, 22, 12, 0.72);
+}
+
+.drawer-panel,
+.recents-panel {
+background: linear-gradient(to bottom, rgba(56, 37, 21, 0.94), rgba(38, 24, 13, 0.96));
+border: 1px solid #8f6b47;
+border-top-color: rgba(255, 245, 230, 0.35);
+border-radius: 22px;
+padding: 20px;
+box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+}
+
+.drawer-title-light {
+color: #fffaf0;
+font-size: 20px;
+font-weight: 800;
+}
+
+button.dark-pill {
+background: linear-gradient(to bottom, #5a3d24, #3f2917);
+color: #fffaf0;
+border: 1px solid #8f6b47;
+border-radius: 11px;
+padding: 6px 14px;
+font-weight: 700;
+}
+
+button.dark-pill:hover {
+background: linear-gradient(to bottom, #6e4b2d, #4f341d);
+border-color: #df9c4f;
+}
+
+button.dark-pill.active-pill {
+background: linear-gradient(to bottom, #df9c4f, #bd762b);
+border-color: #ffd39b;
+color: #ffffff;
+}
+
+.drawer-app-tile {
+background-color: rgba(255, 250, 240, 0.08);
+border: 1px solid rgba(255, 250, 240, 0.14);
+border-radius: 16px;
+}
+
+.drawer-app-tile:hover {
+background-color: rgba(223, 156, 79, 0.24);
+border-color: #df9c4f;
+}
+
+entry.coffee-search-entry {
+background-color: #fffdf9;
+color: #2d1b0c;
+border: 1px solid #b5946e;
+border-radius: 12px;
+padding: 6px 12px;
+font-size: 13px;
+}
+
+/* Поповеры и контекстные меню */
+popover, popover.background {
+background: linear-gradient(to bottom, #fffdf9, #f2e5d0);
+color: #2d1b0c;
+border: 1px solid #bfa382;
+border-radius: 16px;
+box-shadow: 0 8px 24px rgba(45, 27, 12, 0.25);
+}
+
+menu {
+background-color: #fffdf9;
+color: #2d1b0c;
+border: 1px solid #bfa382;
+border-radius: 10px;
+padding: 4px;
+}
+
+menuitem {
+border-radius: 6px;
+padding: 5px 10px;
+}
+
+menuitem:hover {
+background: linear-gradient(to bottom, #df9c4f, #bd762b);
+color: #ffffff;
+}
+
+progressbar trough {
+background-color: #e4d2b7;
+border: 1px solid #bfa382;
+border-radius: 6px;
+min-height: 8px;
+}
+
+progressbar progress {
+background: linear-gradient(to right, #df9c4f, #bd762b);
+border-radius: 6px;
+}

@@ -1,0 +1,30 @@
+#!/bin/sh
+export XDG_CURRENT_DESKTOP=TabletBevel
+export DESKTOP_SESSION=tablet-bevel
+export GDK_BACKEND=x11
+
+KB_CONF="$HOME/.config/tablet-bevel-shell/keyboard.conf"
+if [ -f "$KB_CONF" ]; then
+    . "$KB_CONF"
+    setxkbmap -layout "${LAYOUTS:-us,ru}" -option "" -option "${OPTION:-grp:alt_shift_toggle}" >/dev/null 2>&1 || true
+else
+    setxkbmap -layout us,ru -option grp:alt_shift_toggle >/dev/null 2>&1 || true
+fi
+
+xrdb -merge << 'XRDB'
+Xft.antialias: 1
+Xft.hinting: 1
+Xft.hintstyle: hintslight
+Xft.rgba: rgb
+XRDB
+
+if [ -x /usr/libexec/polkit-mate-authentication-agent-1 ]; then
+    pgrep -f "polkit-mate-authentication-agent-1" >/dev/null || /usr/libexec/polkit-mate-authentication-agent-1 &
+fi
+
+openbox --config-file "$HOME/.config/openbox/rc.xml" &
+OB_PID=$!
+sleep 0.4
+picom --backend xrender --no-fading-openclose >/dev/null 2>&1 &
+python3 -u /usr/lib/tablet-bevel-shell/shell.py &
+wait $OB_PID

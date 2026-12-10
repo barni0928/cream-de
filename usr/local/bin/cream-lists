@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+import os, sys
+sys.path.insert(0, "/usr/lib/cream-suite")
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk
+from cream_theme import apply_cream_style, safe_read_json, atomic_write_json
+
+DATA_FILE = os.path.expanduser("~/.config/tablet-bevel-shell/lists.json")
+
+class CreamLists(Gtk.Window):
+    def __init__(self):
+        super().__init__(title="Cream Lists — Задачи и списки")
+        self.set_default_size(760, 500)
+        apply_cream_style(self)
+        self.data = safe_read_json(DATA_FILE, {"Личное": [], "Работа": [], "Покупки": []})
+        if not self.data:
+            self.data = {"Личное": []}
+        self.cur_cat = next(iter(self.data.keys()))
+
+        root = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        root.set_border_width(12)
+        self.add(root)
+
+        side = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        side.set_size_request(210, -1)
+        side.get_style_context().add_class("cream-sidebar")
+        self.cat_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        side.pack_start(self.cat_box, True, True, 0)
+
+        new_cat_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        self.cat_entry = Gtk.Entry(placeholder_text="Новый список...")
+        self.cat_entry.get_style_context().add_class("cream-entry")
+        b_add_cat = Gtk.Button(label="＋")
+        b_add_cat.get_style_context().add_class("cream-btn")
+        b_add_cat.connect("clicked", self._add_cat)
+        new_cat_row.pack_start(self.cat_entry, True, True, 0)
+        new_cat_row.pack_start(b_add_cat, False, False, 0)
+        side.pack_end(new_cat_row, False, False, 0)
+        root.pack_start(side, False, False, 0)
+
+        right = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        hdr.get_style_context().add_class("cream-header-card")
+        self.hdr_lbl = Gtk.Label(xalign=0)
+        self.hdr_lbl.get_style_context().add_class("cream-title")
+        b_clear = Gtk.Button(label="Очистить выполненные")
+        b_clear.get_style_context().add_class("cream-btn")
+        b_clear.connect("clicked", self._clear_done)
+        hdr.pack_start(self.hdr_lbl, True, True, 0)
+        hdr.pack_end(b_clear, False, False, 0)
+        right.pack_start(hdr, False, False, 0)
+
+        add_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.task_entry = Gtk.Entry(placeholder_text="Добавить задачу и нажать Enter...")
+        self.task_entry.get_style_context().add_class("cream-entry")
+        self.task_entry.connect("activate", self._add_task)
+        b_add = Gtk.Button(label="Добавить")
+        b_add.get_style_context().add_class("cream-btn")
+        b_add.get_style_context().add_class("accent")
+        b_add.connect("clicked", self._add_task)
+        add_row.pack_start(self.task_entry, True, True, 0)
+        add_row.pack_start(b_add, False, False, 0)
+        right.pack_start(add_row, False, False, 0)
+
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        card.get_style_context().add_class("cream-card")
+        self.tasks_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        sc = Gtk.ScrolledWindow()
+        sc.add(self.tasks_box)
+        card.pack_start(sc, True, True, 0)
+        right.pack_start(card, True, True, 0)
+        root.pack_start(right, True, True, 0)
+
+        self._render_all()
+
+    def _save(self):
+        atomic_write_json(DATA_FILE, self.data)
+
+    def _render_all(self):
+        for w in self.cat_box.get_children():
+            self.cat_box.remove(w)
+        for cat in self.data.keys():
+            b = Gtk.Button(label=f"📁 {cat} ({len(self.data[cat])})")
+            b.get_style_context().add_class("cream-nav-item")
+            if cat == self.cur_cat:
+                b.get_style_context().add_class("active")
+            b.connect("clicked", lambda _b, c=cat: self._select_cat(c))
+            self.cat_box.pack_start(b, False, False, 0)
+        self.cat_box.show_all()
+
+        self.hdr_lbl.set_text(self.cur_cat)
+        for w in self.tasks_box.get_children():
+            self.tasks_box.remove(w)
+        for idx, item in enumerate(self.data.get(self.cur_cat, [])):
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            chk = Gtk.CheckButton(label=item.get("text", ""))
+            chk.set_active(bool(item.get("done")))
+            chk.connect("toggled", self._toggle_task, idx)
+            rm = Gtk.Button(label="✕")
+            rm.get_style_context().add_class("cream-btn")
+            rm.connect("clicked", self._del_task, idx)
+            row.pack_start(chk, True, True, 0)
+            row.pack_end(rm, False, False, 0)
+            self.tasks_box.pack_start(row, False, False, 0)
+        self.tasks_box.show_all()
+
+    def _select_cat(self, cat):
+        self.cur_cat = cat
+        self._render_all()
+
+    def _add_cat(self, _w):
+        name = self.cat_entry.get_text().strip()
+        if name and name not in self.data:
+            self.data[name] = []
+            self.cur_cat = name
+            self.cat_entry.set_text("")
+            self._save(); self._render_all()
+
+    def _add_task(self, _w):
+        txt = self.task_entry.get_text().strip()
+        if txt:
+            self.data.setdefault(self.cur_cat, []).append({"text": txt, "done": False})
+            self.task_entry.set_text("")
+            self._save(); self._render_all()
+
+    def _toggle_task(self, chk, idx):
+        self.data[self.cur_cat][idx]["done"] = chk.get_active()
+        self._save()
+
+    def _del_task(self, _b, idx):
+        self.data[self.cur_cat].pop(idx)
+        self._save(); self._render_all()
+
+    def _clear_done(self, _b):
+        self.data[self.cur_cat] = [x for x in self.data[self.cur_cat] if not x.get("done")]
+        self._save(); self._render_all()
+
+if __name__ == "__main__":
+    w = CreamLists()
+    w.connect("destroy", Gtk.main_quit)
+    w.show_all()
+    Gtk.main()

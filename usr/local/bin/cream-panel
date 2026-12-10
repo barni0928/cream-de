@@ -1,0 +1,106 @@
+#!/usr/bin/env python3
+import os, subprocess, sys, gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk, Pango
+
+sys.path.insert(0, "/usr/lib/cream-suite")
+sys.path.insert(0, "/usr/lib/tablet-bevel-shell")
+from cream_theme import apply_cream_style, safe_read_json, atomic_write_json
+
+try:
+    from ui.bars import TOPBAR_MODULES_CATALOG, DEFAULT_TOPBAR_ITEMS
+except Exception:
+    DEFAULT_TOPBAR_ITEMS = ["clock", "page_title", "search", "sys_stats", "kblayout", "volume", "edit_mode", "power"]
+    TOPBAR_MODULES_CATALOG = [{"id": x, "name": x, "desc": ""} for x in DEFAULT_TOPBAR_ITEMS]
+
+CFG = os.path.expanduser("~/.config/tablet-bevel-shell/layout.json")
+
+class CreamPanelWindow(Gtk.Window):
+    def __init__(self):
+        super().__init__(title="Cream Panel — Настройка панели и дока")
+        self.set_default_size(680, 580)
+        self.set_icon_name("preferences-desktop-panel")
+        apply_cream_style(self)
+        data = safe_read_json(CFG, {})
+        if not isinstance(data, dict): data = {}
+        active = data.get("topbar_items")
+        self.active_items = list(active) if (isinstance(active, list) and active) else list(DEFAULT_TOPBAR_ITEMS)
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12); root.set_border_width(14); self.add(root)
+        hdr = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2); hdr.get_style_context().add_class("cream-header-card")
+        t = Gtk.Label(label="⚙ Верхняя панель и нижний док", xalign=0); t.get_style_context().add_class("cream-title")
+        s = Gtk.Label(label="Изменения применяются к tablet-bevel-shell мгновенно без перезапуска сеанса", xalign=0); s.get_style_context().add_class("cream-subtitle")
+        hdr.pack_start(t, False, False, 0); hdr.pack_start(s, False, False, 0); root.pack_start(hdr, False, False, 0)
+
+        ah_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8); ah_card.get_style_context().add_class("cream-card")
+        self.top_ah = Gtk.CheckButton(label="Автоскрытие верхней статус-панели при открытых окнах")
+        self.top_ah.set_active(bool(data.get("top_autohide", True)))
+        self.dock_ah = Gtk.CheckButton(label="Автоскрытие нижнего дока при открытых окнах")
+        self.dock_ah.set_active(bool(data.get("dock_autohide", True)))
+        ah_card.pack_start(self.top_ah, False, False, 0); ah_card.pack_start(self.dock_ah, False, False, 0)
+        root.pack_start(ah_card, False, False, 0)
+
+        mod_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8); mod_card.get_style_context().add_class("cream-card")
+        mlbl = Gtk.Label(label="Модули верхней панели", xalign=0); mlbl.get_style_context().add_class("cream-title")
+        mod_card.pack_start(mlbl, False, False, 0)
+
+        sc = Gtk.ScrolledWindow(); sc.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.mod_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6); sc.add(self.mod_box)
+        mod_card.pack_start(sc, True, True, 0); root.pack_start(mod_card, True, True, 0)
+        self.name_sg = Gtk.SizeGroup(mode=Gtk.SizeGroupMode.HORIZONTAL)
+        self.rebuild_modules_list()
+
+        btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        reset_b = Gtk.Button(label="Сбросить"); reset_b.get_style_context().add_class("cream-btn"); reset_b.connect("clicked", self.on_reset)
+        self.status_lbl = Gtk.Label(label="", xalign=0); self.status_lbl.get_style_context().add_class("cream-subtitle")
+        apply_b = Gtk.Button(label="Применить и сохранить"); apply_b.get_style_context().add_class("cream-btn"); apply_b.get_style_context().add_class("accent")
+        apply_b.connect("clicked", self.on_save)
+        btn_row.pack_start(reset_b, False, False, 0); btn_row.pack_start(self.status_lbl, True, True, 8); btn_row.pack_end(apply_b, False, False, 0)
+        root.pack_end(btn_row, False, False, 0)
+
+    def rebuild_modules_list(self):
+        for ch in self.mod_box.get_children(): self.mod_box.remove(ch)
+        cat_map = {m["id"]: m for m in TOPBAR_MODULES_CATALOG}
+        ordered = list(self.active_items) + [m["id"] for m in TOPBAR_MODULES_CATALOG if m["id"] not in self.active_items]
+        for mid in ordered:
+            meta = cat_map.get(mid, {"id": mid, "name": mid, "desc": ""})
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            is_on = mid in self.active_items
+            chk = Gtk.CheckButton(label=f"{meta['name']}"); chk.set_active(is_on); chk.connect("toggled", self.on_toggle_mod, mid)
+            self.name_sg.add_widget(chk); row.pack_start(chk, False, False, 0)
+            desc = Gtk.Label(label=meta.get("desc", ""), xalign=0); desc.set_ellipsize(Pango.EllipsizeMode.END); desc.get_style_context().add_class("cream-subtitle")
+            row.pack_start(desc, True, True, 0)
+            if is_on:
+                idx = self.active_items.index(mid)
+                up_b = Gtk.Button(label="↑"); up_b.get_style_context().add_class("cream-btn"); up_b.set_sensitive(idx > 0); up_b.connect("clicked", self.on_move_mod, idx, -1)
+                dn_b = Gtk.Button(label="↓"); dn_b.get_style_context().add_class("cream-btn"); dn_b.set_sensitive(idx < len(self.active_items) - 1); dn_b.connect("clicked", self.on_move_mod, idx, 1)
+                row.pack_end(dn_b, False, False, 0); row.pack_end(up_b, False, False, 0)
+            self.mod_box.pack_start(row, False, False, 0)
+        self.mod_box.show_all()
+
+    def on_toggle_mod(self, btn, mid):
+        if btn.get_active() and mid not in self.active_items: self.active_items.append(mid)
+        elif not btn.get_active() and mid in self.active_items: self.active_items.remove(mid)
+        self.rebuild_modules_list()
+
+    def on_move_mod(self, _b, idx, delta):
+        dst = idx + delta
+        if 0 <= idx < len(self.active_items) and 0 <= dst < len(self.active_items):
+            self.active_items[idx], self.active_items[dst] = self.active_items[dst], self.active_items[idx]
+            self.rebuild_modules_list()
+
+    def on_reset(self, _b):
+        self.active_items = list(DEFAULT_TOPBAR_ITEMS); self.top_ah.set_active(True); self.dock_ah.set_active(True); self.rebuild_modules_list()
+
+    def on_save(self, _b):
+        latest = safe_read_json(CFG, {})
+        if not isinstance(latest, dict): latest = {}
+        latest["top_autohide"] = self.top_ah.get_active()
+        latest["dock_autohide"] = self.dock_ah.get_active()
+        latest["topbar_items"] = list(self.active_items)
+        atomic_write_json(CFG, latest)
+        subprocess.run(["pkill", "-SIGUSR1", "-f", "/usr/lib/tablet-bevel-shell/shell.py"], check=False)
+        self.status_lbl.set_text("Сохранено и применено!")
+
+if __name__ == "__main__":
+    win = CreamPanelWindow(); win.connect("destroy", Gtk.main_quit); win.show_all(); Gtk.main()

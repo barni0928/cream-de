@@ -1,0 +1,1244 @@
+#!/usr/bin/env python3
+import ast
+import datetime
+import hashlib
+import io
+import math
+import os
+import platform
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import threading
+import tokenize
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gtk, Gdk, GLib
+
+sys.path.insert(0, "/usr/lib/cream-suite")
+try:
+    from cream_theme import apply_cream_style
+except Exception:
+    def apply_cream_style(_w):
+        pass
+
+HOME = os.path.expanduser("~")
+DUMP_DIR = os.path.join(HOME, "de-dumps")
+DEVTOOLS_CLI = os.path.join(HOME, ".local/bin/de-devtools")
+
+MAX_CHAT_PARTS = 9
+MIN_PART_BYTES = 42 * 1024
+HARD_PART_BYTES = 85 * 1024
+
+PROJECT_DIRS = [
+    "/usr/lib/tablet-bevel-shell",
+    "/usr/lib/cream-suite",
+    "/usr/local/bin",
+    os.path.join(HOME, ".config/openbox"),
+    os.path.join(HOME, ".config/tablet-bevel-shell"),
+]
+
+DEFAULT_REPOS = [
+    os.path.join(HOME, "Projects"),
+    os.path.join(HOME, "tablet-bevel-shell"),
+    os.path.join(HOME, "cream-suite"),
+    os.path.join(HOME, "game-vault-gtk"),
+    os.path.join(HOME, "debian-store"),
+]
+
+DUMP_PROFILES = {
+    "full": {
+        "label": "Полный дамп экосистемы (все проекты и конфиги)",
+        "dirs": [
+            os.path.join(HOME, ".config/openbox"),
+            os.path.join(HOME, ".config/picom"),
+            os.path.join(HOME, ".config/gtk-3.0"),
+            os.path.join(HOME, ".config/gtk-4.0"),
+            os.path.join(HOME, ".config/qt5ct"),
+            os.path.join(HOME, ".config/qt6ct"),
+            os.path.join(HOME, ".config/tablet-bevel-shell"),
+            os.path.join(HOME, ".config/game-vault"),
+            os.path.join(HOME, ".config/debian-store"),
+            os.path.join(HOME, ".themes"),
+            os.path.join(HOME, ".local/share/themes"),
+            os.path.join(HOME, ".local/bin"),
+            os.path.join(HOME, "Projects"),
+            os.path.join(HOME, "tablet-bevel-shell"),
+            os.path.join(HOME, "cream-suite"),
+            os.path.join(HOME, "game-vault-gtk"),
+            os.path.join(HOME, "debian-store"),
+            "/usr/lib/tablet-bevel-shell",
+            "/usr/lib/cream-suite",
+            "/usr/lib/game-vault",
+            "/usr/lib/game-vault-gtk",
+            "/usr/lib/debian-store",
+            "/usr/share/game-vault",
+            "/usr/share/debian-store",
+            "/usr/local/bin",
+        ],
+        "bin_prefixes": ("game-vault", "debian-store", "cream-", "tablet-bevel"),
+    },
+    "shell": {
+        "label": "Оболочка и конфиги (Tablet Bevel Shell + Openbox + темы)",
+        "dirs": [
+            os.path.join(HOME, ".config/openbox"),
+            os.path.join(HOME, ".config/picom"),
+            os.path.join(HOME, ".config/gtk-3.0"),
+            os.path.join(HOME, ".config/gtk-4.0"),
+            os.path.join(HOME, ".config/tablet-bevel-shell"),
+            os.path.join(HOME, ".themes"),
+            os.path.join(HOME, ".local/share/themes"),
+            os.path.join(HOME, ".local/bin"),
+            os.path.join(HOME, "tablet-bevel-shell"),
+            "/usr/lib/tablet-bevel-shell",
+        ],
+        "bin_prefixes": ("tablet-bevel",),
+    },
+    "cream-apps": {
+        "label": "Приложения Cream Suite (/usr/lib/cream-suite + /usr/local/bin)",
+        "dirs": [
+            os.path.join(HOME, "cream-suite"),
+            "/usr/lib/cream-suite",
+            "/usr/local/bin",
+        ],
+        "bin_prefixes": ("cream-",),
+    },
+    "stores": {
+        "label": "Магазины (Game Vault и Debian Store)",
+        "dirs": [
+            os.path.join(HOME, ".config/game-vault"),
+            os.path.join(HOME, ".config/debian-store"),
+            os.path.join(HOME, "game-vault-gtk"),
+            os.path.join(HOME, "debian-store"),
+            "/usr/lib/game-vault",
+            "/usr/lib/game-vault-gtk",
+            "/usr/lib/debian-store",
+            "/usr/share/game-vault",
+            "/usr/share/debian-store",
+        ],
+        "bin_prefixes": ("game-vault", "debian-store"),
+    },
+}
+
+SKIP_EXTS = (".png", ".jpg", ".jpeg", ".gif", ".ico", ".svg", ".webp", ".bak", ".pyc", ".db", ".sqlite", ".mo", ".pot")
+ALLOW_EXTS = (".py", ".sh", ".css", ".xml", ".conf", ".json", ".lua", ".desktop", ".ini", ".service")
+
+FILE_BLOCK_RE = re.compile(
+    r"===\s*FILE:\s*(?P<path>[^\n=]+?)\s*===\r?\n(?P<body>.*?)\r?\n===\s*END FILE\s*===",
+    re.DOTALL,
+)
+FENCED_BLOCK_RE = re.compile(
+    r"(?P<context>(?:^[^\n`]*\n){0,2})```(?P<lang>[a-zA-Z0-9_-]*)\r?\n(?P<body>.*?)```",
+    re.MULTILINE | re.DOTALL,
+)
+PATH_HINT_RE = re.compile(r"((?:/|~/)[\w./-]+\.(?:py|sh|css|json|desktop|service|conf|lua|xml)|/usr/local/bin/[\w.-]+)")
+
+
+def _apply_mono_css():
+    css = b"""
+    .cream-mono-view text, textview.cream-mono-view {
+        font-family: "JetBrains Mono", monospace;
+        font-size: 10pt;
+    }
+    """
+    provider = Gtk.CssProvider()
+    provider.load_from_data(css)
+    screen = Gdk.Screen.get_default()
+    if screen:
+        Gtk.StyleContext.add_provider_for_screen(
+            screen, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+
+
+def _needs_exec_bit(filepath: str, code: str = "") -> bool:
+    base = os.path.basename(filepath)
+    return (
+        filepath.endswith((".sh", ".py"))
+        or "/bin/" in filepath
+        or base == "autostart"
+        or code.lstrip().startswith("#!")
+    )
+
+
+def _iter_project_files():
+    for base in PROJECT_DIRS:
+        if not os.path.isdir(base):
+            continue
+        for root, dirs, files in os.walk(base):
+            dirs[:] = [d for d in dirs if d not in ("__pycache__", ".git")]
+            for fn in files:
+                if fn.endswith(".bak"):
+                    continue
+                full = os.path.join(root, fn)
+                if fn.endswith((".py", ".css", ".xml", ".json", ".sh")) or fn == "autostart" or base == "/usr/local/bin":
+                    yield full
+
+
+def _extract_symbols(code: str):
+    classes, funcs = [], []
+    try:
+        tree = ast.parse(code)
+        for node in tree.body:
+            if isinstance(node, ast.ClassDef):
+                classes.append(node.name)
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                funcs.append(node.name)
+    except SyntaxError:
+        classes = re.findall(r"^\s*class\s+([A-Za-z_]\w*)", code, re.M)
+        funcs = re.findall(r"^\s*def\s+([A-Za-z_]\w*)", code, re.M)
+    return classes, funcs
+
+
+def resolve_target_file(code: str, context_before: str = ""):
+    head = "\n".join(code.splitlines()[:4]) + "\n" + context_before
+    m = PATH_HINT_RE.search(head)
+    if m:
+        return os.path.expanduser(m.group(1).strip()), "overwrite"
+
+    classes, funcs = _extract_symbols(code)
+    best_path = None
+    best_score = 0
+    best_mode = "overwrite"
+
+    for path in _iter_project_files():
+        if not path.endswith(".py") and not path.startswith("/usr/local/bin/"):
+            continue
+        try:
+            with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                src = f.read()
+        except OSError:
+            continue
+
+        score = 0
+        mode = "overwrite"
+
+        for cls in classes:
+            if re.search(rf"^\s*class\s+{re.escape(cls)}\b", src, re.M):
+                score += 10
+                mode = "overwrite"
+
+        for fn in funcs:
+            if re.search(rf"^\s*def\s+{re.escape(fn)}\b", src, re.M):
+                score += 6
+                if not classes:
+                    mode = "merge_methods"
+            elif re.search(rf"\.{re.escape(fn)}\s*\(", src):
+                if path.endswith("overlays.py"):
+                    shell_path = os.path.join(os.path.dirname(path), "shell.py")
+                    if os.path.isfile(shell_path):
+                        return shell_path, "merge_methods"
+
+        if score > best_score:
+            best_score = score
+            best_path = path
+            best_mode = mode
+
+    return best_path or "", best_mode
+
+
+def merge_python_methods(target_path: str, snippet: str) -> str:
+    with open(target_path, "r", encoding="utf-8") as f:
+        orig_src = f.read()
+
+    orig_lines = orig_src.splitlines(keepends=True)
+    orig_tree = ast.parse(orig_src)
+    snip_tree = ast.parse(snippet)
+
+    new_funcs = [
+        n for n in snip_tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+    ]
+    if not new_funcs:
+        return orig_src + ("\n" if not orig_src.endswith("\n") else "") + snippet + "\n"
+
+    snip_lines = snippet.splitlines(keepends=True)
+    target_class = next((n for n in orig_tree.body if isinstance(n, ast.ClassDef)), None)
+    indent = "    " if target_class else ""
+
+    scope_nodes = target_class.body if target_class else orig_tree.body
+    existing_map = {
+        n.name: n
+        for n in scope_nodes
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+
+    append_blocks = []
+    replacements = []
+
+    for fn_node in new_funcs:
+        raw_block = "".join(snip_lines[fn_node.lineno - 1 : fn_node.end_lineno])
+        dedented = re.sub(r"^[ \t]{4}", "", raw_block, flags=re.M) if indent == "" else raw_block
+        if indent and not dedented.startswith("    "):
+            dedented = "\n".join((indent + ln if ln.strip() else ln) for ln in dedented.splitlines())
+        if not dedented.endswith("\n"):
+            dedented += "\n"
+
+        if fn_node.name in existing_map:
+            old_node = existing_map[fn_node.name]
+            replacements.append((old_node.lineno - 1, old_node.end_lineno, "\n" + dedented))
+        else:
+            append_blocks.append("\n" + dedented)
+
+    for start, end, text in sorted(replacements, key=lambda x: x[0], reverse=True):
+        orig_lines[start:end] = [text]
+
+    if append_blocks:
+        insert_idx = target_class.end_lineno if target_class else len(orig_lines)
+        orig_lines[insert_idx:insert_idx] = append_blocks
+
+    return "".join(orig_lines)
+
+
+def parse_ai_response(text: str) -> list:
+    tasks = []
+    explicit = list(FILE_BLOCK_RE.finditer(text))
+    if explicit:
+        for m in explicit:
+            tasks.append({
+                "path": os.path.expanduser(m.group("path").strip()),
+                "code": m.group("body").strip() + "\n",
+                "mode": "overwrite",
+                "source": "explicit",
+            })
+        return tasks
+
+    for m in FENCED_BLOCK_RE.finditer(text):
+        lang = (m.group("lang") or "").lower()
+        body = m.group("body").strip()
+        if not body or lang in ("text", "txt", "output", "console", "bash", "sh"):
+            continue
+        path, mode = resolve_target_file(body, m.group("context") or "")
+        tasks.append({
+            "path": path,
+            "code": body + "\n",
+            "mode": mode,
+            "source": "auto",
+        })
+    return tasks
+
+
+def _is_text_file(filepath: str) -> bool:
+    try:
+        with open(filepath, "rb") as f:
+            chunk = f.read(4096)
+        if b"\x00" in chunk:
+            return False
+        return True
+    except OSError:
+        return False
+
+
+def _minify_python(src: str) -> str:
+    try:
+        out_tokens = []
+        prev_toktype = tokenize.INDENT
+        last_lineno = -1
+        last_col = 0
+        tokgen = tokenize.generate_tokens(io.StringIO(src).readline)
+        for toktype, ttext, (slineno, scol), (elineno, ecol), _ltext in tokgen:
+            if slineno > last_lineno:
+                last_col = 0
+            if scol > last_col:
+                out_tokens.append(" " * (scol - last_col))
+            if toktype == tokenize.COMMENT:
+                if slineno == 1 and ttext.startswith("#!"):
+                    out_tokens.append(ttext)
+            elif toktype == tokenize.STRING and prev_toktype in (tokenize.INDENT, tokenize.NEWLINE, tokenize.NL):
+                # Вырезаем docstring-и (строки-выражения в начале блоков)
+                pass
+            else:
+                out_tokens.append(ttext)
+            prev_toktype = toktype
+            last_col = ecol
+            last_lineno = elineno
+        cleaned = "".join(out_tokens)
+    except Exception:
+        cleaned = src
+
+    lines = []
+    for ln in cleaned.splitlines():
+        s = ln.rstrip()
+        if not s:
+            continue
+        # Сжимаем 4-пробельные отступы в 2 пробела для экономии ~25% объёма
+        lead = len(s) - len(s.lstrip(" "))
+        if lead >= 4:
+            s = " " * (lead // 2) + s.lstrip(" ")
+        lines.append(s)
+    return "\n".join(lines)
+
+
+def _compact_dump_content(fp: str, content: str) -> str:
+    low = fp.lower()
+    is_py = low.endswith(".py") or content.lstrip().startswith("#!/usr/bin/env python") or content.lstrip().startswith("#!/usr/bin/python")
+    if is_py:
+        return _minify_python(content)
+
+    if low.endswith(".css"):
+        txt = re.sub(r"/\*.*?\*/", "", content, flags=re.DOTALL)
+        lines = [re.sub(r"\s+", " ", ln).strip() for ln in txt.splitlines() if ln.strip()]
+        return "\n".join(lines)
+
+    if low.endswith(".xml"):
+        txt = re.sub(r"<!--.*?-->", "", content, flags=re.DOTALL)
+        lines = [ln.strip() for ln in txt.splitlines() if ln.strip()]
+        return "\n".join(lines)
+
+    if low.endswith(".json"):
+        try:
+            import json
+            return json.dumps(json.loads(content), ensure_ascii=False, separators=(",", ":"))
+        except Exception:
+            pass
+
+    # Для конфигов, shell, desktop и прочих текстовых файлов
+    lines = []
+    for idx, ln in enumerate(content.splitlines()):
+        s = ln.strip()
+        if not s:
+            continue
+        if s.startswith("#") and not (idx == 0 and s.startswith("#!")):
+            continue
+        lines.append(ln.rstrip())
+    return "\n".join(lines)
+
+
+def _split_oversized_file(fp: str, content: str, max_bytes: int) -> list:
+    full_blk = f"=== FILE: {fp} ===\n{content}\n=== END FILE ===\n\n"
+    if len(full_blk.encode("utf-8")) <= max_bytes:
+        return [full_blk]
+
+    lines = content.splitlines(keepends=True)
+    sub_chunks = []
+    cur_lines = []
+    cur_bytes = 0
+    safe_limit = max(8 * 1024, max_bytes - 512)
+
+    for ln in lines:
+        ln_b = len(ln.encode("utf-8"))
+        if cur_lines and (cur_bytes + ln_b > safe_limit):
+            sub_chunks.append("".join(cur_lines))
+            cur_lines = [ln]
+            cur_bytes = ln_b
+        else:
+            cur_lines.append(ln)
+            cur_bytes += ln_b
+    if cur_lines:
+        sub_chunks.append("".join(cur_lines))
+
+    total = len(sub_chunks)
+    result = []
+    for idx, part_txt in enumerate(sub_chunks, 1):
+        hdr = f"=== FILE: {fp} (часть {idx}/{total}) ===\n"
+        ftr = f"\n=== END FILE ({idx}/{total}) ===\n\n"
+        result.append(hdr + part_txt.rstrip("\n") + ftr)
+    return result
+
+
+def collect_dump_blocks(profile_key: str, compact_mode: bool = True) -> list:
+    prof = DUMP_PROFILES.get(profile_key, DUMP_PROFILES["full"])
+    seen_paths = set()
+    seen_hashes = set()
+    candidates = []
+
+    for base in prof["dirs"]:
+        if not os.path.isdir(base):
+            continue
+        for root, dirs, files in os.walk(base):
+            dirs[:] = sorted(d for d in dirs if d not in (".git", "__pycache__", "node_modules"))
+            rel_depth = 0 if root == base else len(os.path.relpath(root, base).split(os.sep))
+            if rel_depth >= 4:
+                dirs[:] = []
+            for fn in sorted(files):
+                fp = os.path.join(root, fn)
+                if fp in seen_paths or os.path.islink(fp):
+                    continue
+                if fn.lower().endswith(SKIP_EXTS):
+                    continue
+                is_config_area = "/.config/" in base or "/themes" in base
+                has_ext = "." in fn
+                if not is_config_area and has_ext and not fn.lower().endswith(ALLOW_EXTS):
+                    continue
+                seen_paths.add(fp)
+                candidates.append(fp)
+
+    if os.path.isdir("/usr/bin"):
+        for fn in sorted(os.listdir("/usr/bin")):
+            if fn.startswith(prof["bin_prefixes"]):
+                fp = os.path.join("/usr/bin", fn)
+                if fp not in seen_paths and os.path.isfile(fp) and not os.path.islink(fp):
+                    seen_paths.add(fp)
+                    candidates.append(fp)
+
+    blocks = []
+    skipped_dups = 0
+    for fp in candidates:
+        if not _is_text_file(fp):
+            continue
+        try:
+            with open(fp, "r", encoding="utf-8", errors="replace") as f:
+                raw_content = f.read()
+        except OSError:
+            continue
+
+        digest = hashlib.sha1(raw_content.strip().encode("utf-8", errors="ignore")).hexdigest()
+        if digest in seen_hashes:
+            skipped_dups += 1
+            continue
+        seen_hashes.add(digest)
+
+        proc_content = _compact_dump_content(fp, raw_content) if compact_mode else raw_content
+        if not proc_content.strip():
+            continue
+
+        full_block = f"=== FILE: {fp} ===\n{proc_content}\n=== END FILE ===\n\n"
+        blocks.append((fp, full_block, proc_content))
+
+    return blocks, skipped_dups
+
+
+def _pack_into_chunks(blocks: list, part_limit: int) -> list:
+    chunks = []
+    cur_buf = []
+    cur_size = 0
+    for fp, _full_blk, proc_content in blocks:
+        for blk in _split_oversized_file(fp, proc_content, part_limit):
+            b_len = len(blk.encode("utf-8"))
+            if cur_buf and (cur_size + b_len > part_limit):
+                chunks.append("".join(cur_buf))
+                cur_buf = [blk]
+                cur_size = b_len
+            else:
+                cur_buf.append(blk)
+                cur_size += b_len
+    if cur_buf:
+        chunks.append("".join(cur_buf))
+    return chunks
+
+
+def build_and_write_dumps(profile_key: str, split_parts: bool, compact_mode: bool = True, max_parts: int = MAX_CHAT_PARTS):
+    os.makedirs(DUMP_DIR, exist_ok=True)
+    ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    os_name = platform.platform()
+    try:
+        with open("/etc/os-release", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("PRETTY_NAME="):
+                    os_name = line.split("=", 1)[1].strip().strip('"')
+                    break
+    except OSError:
+        pass
+
+    blocks, skipped_dups = collect_dump_blocks(profile_key, compact_mode=compact_mode)
+
+    header = (
+        f"=== SYSTEM & DE DUMP [{profile_key.upper()}] ({ts}) ===\n"
+        f"OS: {os_name} | Kernel: {platform.release()} | Compact: {'ON' if compact_mode else 'OFF'}\n"
+        f"========================================\n\n"
+    )
+
+    full_path = os.path.join(DUMP_DIR, f"de_dump_{profile_key}_{ts}.txt")
+    with open(full_path, "w", encoding="utf-8") as out:
+        out.write(header)
+        for _fp, full_blk, _proc in blocks:
+            out.write(full_blk)
+
+    part_paths = []
+    if split_parts and blocks:
+        total_bytes = sum(len(fb.encode("utf-8")) for _, fb, _ in blocks)
+        # Автоподбор размера чанка, чтобы уложиться строго в <= max_parts (9 частей)
+        target_limit = max(MIN_PART_BYTES, int(math.ceil(total_bytes / max_parts) * 1.12))
+        chunks = _pack_into_chunks(blocks, target_limit)
+
+        while len(chunks) > max_parts:
+            target_limit = int(target_limit * 1.18)
+            chunks = _pack_into_chunks(blocks, target_limit)
+
+        total_parts = len(chunks)
+        for idx, body_txt in enumerate(chunks, 1):
+            p_path = os.path.join(DUMP_DIR, f"de_dump_{profile_key}_{ts}_part_{idx:02d}_of_{total_parts:02d}.txt")
+            part_hdr = (
+                f"=== DE DUMP [{profile_key.upper()}] — ЧАСТЬ {idx} ИЗ {total_parts} ({ts}) ===\n"
+                f"OS: {os_name} | Kernel: {platform.release()}\n"
+                f"========================================\n\n"
+            )
+            with open(p_path, "w", encoding="utf-8") as pf:
+                pf.write(part_hdr + body_txt)
+            part_paths.append(p_path)
+
+    return full_path, [fp for fp, _, _ in blocks], part_paths, skipped_dups
+
+
+def _has_polkit_agent() -> bool:
+    try:
+        out = subprocess.check_output(["ps", "-eo", "comm"], text=True)
+        return any("polkit" in line for line in out.splitlines())
+    except Exception:
+        return False
+
+
+class CreamDevToolsWindow(Gtk.Window):
+    def __init__(self):
+        super().__init__(title="Cream DevStudio — Умное применение кода и DE")
+        self.set_default_size(1060, 740)
+        self.set_icon_name("applications-development")
+        apply_cream_style(self)
+        _apply_mono_css()
+
+        self.last_dump_path = None
+        self.last_dump_parts = []
+        self.parsed_tasks = []
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        root.set_border_width(12)
+        self.add(root)
+
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        hdr.get_style_context().add_class("cream-header-card")
+        title_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        t_lbl = Gtk.Label(label="🛠 Cream DevStudio (Smart AST)", xalign=0)
+        t_lbl.get_style_context().add_class("cream-title")
+        s_lbl = Gtk.Label(label="Автораспознавание файлов по классам/методам, встраивание функций, умные дампы и GitHub", xalign=0)
+        s_lbl.get_style_context().add_class("cream-subtitle")
+        title_box.pack_start(t_lbl, False, False, 0)
+        title_box.pack_start(s_lbl, False, False, 0)
+        hdr.pack_start(title_box, True, True, 0)
+
+        b_reload_shell = Gtk.Button(label="🔄 Перезагрузить Shell")
+        b_reload_shell.get_style_context().add_class("cream-btn")
+        b_reload_shell.connect("clicked", self._on_reload_shell)
+        hdr.pack_end(b_reload_shell, False, False, 0)
+
+        self.status_lbl = Gtk.Label(label="Готов к работе", xalign=1)
+        self.status_lbl.get_style_context().add_class("cream-subtitle")
+        hdr.pack_end(self.status_lbl, False, False, 8)
+        root.pack_start(hdr, False, False, 0)
+
+        self.nb = Gtk.Notebook()
+        root.pack_start(self.nb, True, True, 0)
+
+        self._build_apply_tab()
+        self._build_dump_tab()
+        self._build_github_tab()
+
+    def _on_reload_shell(self, _b):
+        subprocess.run(["pkill", "-SIGUSR1", "-f", "/usr/lib/tablet-bevel-shell/shell.py"], check=False)
+        self.status_lbl.set_text("Сигнал перезагрузки отправлен Shell")
+
+    def _log_to(self, textview: Gtk.TextView, msg: str, clear: bool = False):
+        def _upd():
+            buf = textview.get_buffer()
+            if clear:
+                buf.set_text(msg + "\n")
+            else:
+                buf.insert(buf.get_end_iter(), msg + "\n")
+            mark = buf.create_mark(None, buf.get_end_iter(), False)
+            textview.scroll_to_mark(mark, 0.0, True, 0.0, 1.0)
+            return False
+        GLib.idle_add(_upd)
+
+    def _build_apply_tab(self):
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        page.set_border_width(10)
+
+        bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        bar.get_style_context().add_class("cream-card")
+
+        b_paste = Gtk.Button(label="📋 Вставить и распознать")
+        b_paste.get_style_context().add_class("cream-btn")
+        b_paste.connect("clicked", self._on_paste_clipboard)
+
+        b_parse = Gtk.Button(label="🔍 Распознать блоки")
+        b_parse.get_style_context().add_class("cream-btn")
+        b_parse.connect("clicked", lambda _b: self._parse_buffer())
+
+        b_clear = Gtk.Button(label="Очистить")
+        b_clear.get_style_context().add_class("cream-btn")
+        b_clear.connect("clicked", self._on_clear_code)
+
+        b_load = Gtk.Button(label="📂 Файл...")
+        b_load.get_style_context().add_class("cream-btn")
+        b_load.connect("clicked", self._on_load_patch_file)
+
+        self.chk_backup = Gtk.CheckButton(label="Бэкапы .bak")
+        self.chk_backup.set_active(True)
+
+        self.chk_auto_reload = Gtk.CheckButton(label="Обновить Shell")
+        self.chk_auto_reload.set_active(True)
+
+        self.btn_apply = Gtk.Button(label="⚡ Применить файлы в систему")
+        self.btn_apply.get_style_context().add_class("cream-btn")
+        self.btn_apply.get_style_context().add_class("accent")
+        self.btn_apply.connect("clicked", self._on_apply_code)
+
+        for w in (b_paste, b_parse, b_clear, b_load, self.chk_backup, self.chk_auto_reload):
+            bar.pack_start(w, False, False, 0)
+        bar.pack_end(self.btn_apply, False, False, 0)
+        page.pack_start(bar, False, False, 0)
+
+        paned = Gtk.Paned(orientation=Gtk.Orientation.VERTICAL)
+        paned.set_position(290)
+
+        editor_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        editor_card.get_style_context().add_class("cream-card")
+        hint = Gtk.Label(
+            label="Вставьте ответ ИИ целиком (поддерживаются и === FILE: ... ===, и обычные блоки ```python с автопоиском файла):",
+            xalign=0,
+        )
+        hint.get_style_context().add_class("cream-subtitle")
+        editor_card.pack_start(hint, False, False, 0)
+
+        sc = Gtk.ScrolledWindow()
+        sc.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+        self.code_tv = Gtk.TextView()
+        self.code_tv.set_wrap_mode(Gtk.WrapMode.NONE)
+        self.code_tv.get_style_context().add_class("cream-textview")
+        self.code_tv.get_style_context().add_class("cream-mono-view")
+        self.code_buf = self.code_tv.get_buffer()
+        sc.add(self.code_tv)
+        editor_card.pack_start(sc, True, True, 0)
+        paned.pack1(editor_card, True, False)
+
+        targets_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        targets_card.get_style_context().add_class("cream-card")
+        t_hdr = Gtk.Label(label="Распознанные целевые файлы (путь и режим можно изменить вручную):", xalign=0)
+        t_hdr.get_style_context().add_class("cream-subtitle")
+        targets_card.pack_start(t_hdr, False, False, 0)
+
+        t_sc = Gtk.ScrolledWindow()
+        t_sc.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.targets_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        t_sc.add(self.targets_box)
+        targets_card.pack_start(t_sc, True, True, 0)
+        paned.pack2(targets_card, True, False)
+
+        page.pack_start(paned, True, True, 0)
+
+        log_sc = Gtk.ScrolledWindow()
+        log_sc.set_size_request(-1, 120)
+        self.apply_log = Gtk.TextView(editable=False)
+        self.apply_log.get_style_context().add_class("cream-textview")
+        self.apply_log.get_style_context().add_class("cream-mono-view")
+        log_sc.add(self.apply_log)
+        page.pack_end(log_sc, False, False, 0)
+
+        self.nb.append_page(page, Gtk.Label(label="1. Применить код"))
+
+    def _on_clear_code(self, _b):
+        self.code_buf.set_text("")
+        self.parsed_tasks = []
+        for ch in self.targets_box.get_children():
+            self.targets_box.remove(ch)
+
+    def _parse_buffer(self):
+        s, e = self.code_buf.get_bounds()
+        raw = self.code_buf.get_text(s, e, True)
+        self.parsed_tasks = parse_ai_response(raw)
+
+        for ch in self.targets_box.get_children():
+            self.targets_box.remove(ch)
+
+        if not self.parsed_tasks:
+            lbl = Gtk.Label(label="Блоки кода не найдены.", xalign=0)
+            self.targets_box.pack_start(lbl, False, False, 0)
+            self.status_lbl.set_text("Блоки кода не найдены")
+        else:
+            for idx, task in enumerate(self.parsed_tasks, 1):
+                row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+                tag = "[AUTO-AST]" if task["source"] == "auto" else "[FILE]"
+                lbl = Gtk.Label(label=f"#{idx} {tag}:", xalign=0)
+
+                entry = Gtk.Entry()
+                entry.get_style_context().add_class("cream-entry")
+                entry.set_text(task["path"])
+                entry.set_placeholder_text("Укажите /путь/к/файлу...")
+                entry.connect("changed", lambda ent, t=task: t.update({"path": os.path.expanduser(ent.get_text().strip())}))
+
+                mode_combo = Gtk.ComboBoxText()
+                mode_combo.append("overwrite", "Перезаписать файл")
+                mode_combo.append("merge_methods", "Встроить/обновить методы")
+                mode_combo.set_active_id(task["mode"])
+                mode_combo.connect("changed", lambda cb, t=task: t.update({"mode": cb.get_active_id() or "overwrite"}))
+
+                row.pack_start(lbl, False, False, 0)
+                row.pack_start(entry, True, True, 0)
+                row.pack_start(mode_combo, False, False, 0)
+                self.targets_box.pack_start(row, False, False, 0)
+
+            self.status_lbl.set_text(f"Распознано блоков: {len(self.parsed_tasks)}")
+
+        self.targets_box.show_all()
+
+    def _on_paste_clipboard(self, _b):
+        cb = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+        txt = cb.wait_for_text()
+        if not txt:
+            cb_prim = Gtk.Clipboard.get(Gdk.SELECTION_PRIMARY)
+            txt = cb_prim.wait_for_text()
+        if txt:
+            self.code_buf.set_text(txt)
+            self._parse_buffer()
+        else:
+            self.status_lbl.set_text("Буфер обмена пуст")
+
+    def _on_load_patch_file(self, _b):
+        dlg = Gtk.FileChooserDialog(title="Выберите текстовый файл с кодом", transient_for=self, action=Gtk.FileChooserAction.OPEN)
+        dlg.add_buttons("Отмена", Gtk.ResponseType.CANCEL, "Открыть", Gtk.ResponseType.OK)
+        if dlg.run() == Gtk.ResponseType.OK:
+            with open(dlg.get_filename(), "r", encoding="utf-8", errors="replace") as f:
+                self.code_buf.set_text(f.read())
+            self._parse_buffer()
+        dlg.destroy()
+
+    def _post_apply_actions(self, updated_paths):
+        self.btn_apply.set_sensitive(True)
+        if self.chk_auto_reload.get_active():
+            if any("tablet-bevel-shell" in p or "cream_widget" in p or "openbox" in p for p in updated_paths):
+                subprocess.run(["pkill", "-SIGUSR1", "-f", "/usr/lib/tablet-bevel-shell/shell.py"], check=False)
+                self._log_to(self.apply_log, "[*] Оболочка tablet-bevel-shell получила сигнал обновления.")
+
+    def _on_apply_code(self, _b):
+        if not self.parsed_tasks:
+            self._parse_buffer()
+        if not self.parsed_tasks:
+            self._log_to(self.apply_log, "[-] Не найдены блоки кода для применения.", clear=True)
+            return
+
+        self.btn_apply.set_sensitive(False)
+        self._log_to(self.apply_log, f"[*] Обработка блоков: {len(self.parsed_tasks)}", clear=True)
+        make_bak = self.chk_backup.get_active()
+        need_root_files = []
+        all_targets = []
+
+        for task in self.parsed_tasks:
+            filepath = os.path.expanduser(task["path"].strip())
+            if not filepath:
+                self._log_to(self.apply_log, "[-] Пропущен блок без указанного пути.")
+                continue
+
+            try:
+                if task["mode"] == "merge_methods" and os.path.isfile(filepath) and filepath.endswith(".py"):
+                    final_code = merge_python_methods(filepath, task["code"])
+                    op_tag = "Методы встроены"
+                else:
+                    final_code = task["code"]
+                    op_tag = "Записан"
+            except Exception as exc:
+                self._log_to(self.apply_log, f"[-] Ошибка слияния AST для {filepath}: {exc}")
+                continue
+
+            if filepath.endswith(".py") or "/bin/" in filepath:
+                try:
+                    ast.parse(final_code)
+                except SyntaxError as se:
+                    self._log_to(self.apply_log, f"[-] Синтаксическая ошибка в {filepath}: {se}")
+                    self.btn_apply.set_sensitive(True)
+                    self.status_lbl.set_text("Ошибка синтаксиса")
+                    return
+
+            all_targets.append(filepath)
+
+            try:
+                os.makedirs(os.path.dirname(filepath), exist_ok=True)
+                if make_bak and os.path.exists(filepath):
+                    shutil.copy2(filepath, filepath + ".bak")
+                with open(filepath, "w", encoding="utf-8") as out:
+                    out.write(final_code)
+                if _needs_exec_bit(filepath, final_code):
+                    os.chmod(filepath, 0o755)
+                self._log_to(self.apply_log, f"[+] {op_tag}: {filepath}")
+            except PermissionError:
+                need_root_files.append((filepath, final_code, op_tag))
+            except Exception as exc:
+                self._log_to(self.apply_log, f"[-] Ошибка записи {filepath}: {exc}")
+
+        if need_root_files:
+            self._apply_via_pkexec(need_root_files, make_bak, all_targets)
+        else:
+            self.status_lbl.set_text(f"Успешно обновлено файлов: {len(all_targets)}")
+            self._post_apply_actions(all_targets)
+
+    def _run_root_script_in_term(self, tmp_script: str, payload_dir: str):
+        wrapper = os.path.join(payload_dir, "sudo_wrap.sh")
+        with open(wrapper, "w", encoding="utf-8") as wf:
+            wf.write(
+                "#!/bin/bash\n"
+                "echo '=== Cream DevStudio: запись системных файлов ==='\n"
+                f"sudo python3 {shlex.quote(tmp_script)}\n"
+                "RC=$?\n"
+                f"rm -rf {shlex.quote(payload_dir)} {shlex.quote(tmp_script)}\n"
+                "if [ $RC -eq 0 ]; then\n"
+                "  echo '[+] Готово! Окно закроется через 1 сек...'\n"
+                "  sleep 1\n"
+                "else\n"
+                "  echo '[!] Ошибка выполнения. Нажмите Enter для закрытия...'\n"
+                "  read -r _\n"
+                "fi\n"
+                "exit $RC\n"
+            )
+        os.chmod(wrapper, 0o755)
+
+        for term in ("/usr/local/bin/cream-terminal", "cream-terminal", "mate-terminal", "xfce4-terminal", "x-terminal-emulator", "xterm"):
+            bin_path = term if os.path.isfile(term) and os.access(term, os.X_OK) else shutil.which(term)
+            if bin_path:
+                subprocess.run([bin_path, "-e", wrapper], check=False)
+                return True
+        return False
+
+    def _apply_via_pkexec(self, files_list, make_bak, all_targets):
+        self._log_to(self.apply_log, f"[*] Запрос прав администратора для {len(files_list)} системных файлов...")
+        tmp_script = "/tmp/cream_dev_apply_root.py"
+        payload_dir = "/tmp/cream_dev_payload"
+        shutil.rmtree(payload_dir, ignore_errors=True)
+        os.makedirs(payload_dir, exist_ok=True)
+
+        manifest = []
+        for idx, (fp, code, op_tag) in enumerate(files_list):
+            tmp_f = os.path.join(payload_dir, f"f_{idx}.dat")
+            with open(tmp_f, "w", encoding="utf-8") as f:
+                f.write(code)
+            exec_bit = _needs_exec_bit(fp, code)
+            manifest.append((tmp_f, fp, op_tag, exec_bit))
+
+        with open(tmp_script, "w", encoding="utf-8") as sc:
+            sc.write("import os, shutil\n")
+            sc.write(f"manifest = {repr(manifest)}\n")
+            sc.write(f"make_bak = {repr(make_bak)}\n")
+            sc.write("""
+for src, dst, op_tag, exec_bit in manifest:
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    if make_bak and os.path.exists(dst):
+        shutil.copy2(dst, dst + ".bak")
+    shutil.copyfile(src, dst)
+    if exec_bit:
+        os.chmod(dst, 0o755)
+    print(f"[+] (root) {op_tag}: {dst}")
+""")
+
+        def _worker():
+            pk_ok = False
+            err_msg = ""
+            if shutil.which("pkexec") and _has_polkit_agent():
+                try:
+                    res = subprocess.run(["pkexec", "python3", tmp_script], capture_output=True, text=True, timeout=45)
+                    if res.returncode == 0:
+                        pk_ok = True
+                        if res.stdout:
+                            self._log_to(self.apply_log, res.stdout.strip())
+                    else:
+                        err_msg = (res.stderr or "").strip()
+                except subprocess.TimeoutExpired:
+                    err_msg = "таймаут ожидания окна pkexec"
+                except Exception as exc:
+                    err_msg = str(exc)
+            else:
+                err_msg = "polkit-агент не запущен"
+
+            if pk_ok:
+                GLib.idle_add(self.status_lbl.set_text, "Системные файлы обновлены!")
+                GLib.idle_add(self._post_apply_actions, all_targets)
+                shutil.rmtree(payload_dir, ignore_errors=True)
+                if os.path.exists(tmp_script):
+                    os.remove(tmp_script)
+                return
+
+            self._log_to(self.apply_log, f"[!] pkexec не сработал ({err_msg}) — открываю терминал с sudo...")
+            done_evt = threading.Event()
+            ok_box = [False]
+
+            def _open_in_ui():
+                ok_box[0] = self._run_root_script_in_term(tmp_script, payload_dir)
+                done_evt.set()
+                return False
+
+            GLib.idle_add(_open_in_ui)
+            done_evt.wait()
+
+            if ok_box[0]:
+                all_written = all(os.path.exists(dst) for _, dst, _, _ in manifest)
+                if all_written:
+                    self._log_to(self.apply_log, "[+] Системные файлы записаны через терминал.")
+                    GLib.idle_add(self.status_lbl.set_text, "Системные файлы обновлены!")
+                    GLib.idle_add(self._post_apply_actions, all_targets)
+                else:
+                    self._log_to(self.apply_log, "[-] Операция отменена в терминале.")
+                    GLib.idle_add(self.btn_apply.set_sensitive, True)
+                    GLib.idle_add(self.status_lbl.set_text, "Требуются права root")
+            else:
+                self._log_to(self.apply_log, "[-] Не удалось запустить терминал для ввода sudo.")
+                GLib.idle_add(self.btn_apply.set_sensitive, True)
+                GLib.idle_add(self.status_lbl.set_text, "Ошибка прав администратора")
+                shutil.rmtree(payload_dir, ignore_errors=True)
+                if os.path.exists(tmp_script):
+                    os.remove(tmp_script)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _build_dump_tab(self):
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        page.set_border_width(10)
+
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        card.get_style_context().add_class("cream-card")
+
+        lbl = Gtk.Label(
+            label=f"Умный сборщик исходников и конфигов DE с компрессией кода и автоподгонкой строго в ≤{MAX_CHAT_PARTS} вложений:",
+            xalign=0,
+        )
+        lbl.set_line_wrap(True)
+        card.pack_start(lbl, False, False, 0)
+
+        opt_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        opt_row.pack_start(Gtk.Label(label="Профиль дампа:", xalign=0), False, False, 0)
+
+        self.dump_profile_combo = Gtk.ComboBoxText()
+        for key, info in DUMP_PROFILES.items():
+            self.dump_profile_combo.append(key, info["label"])
+        self.dump_profile_combo.set_active_id("full")
+        opt_row.pack_start(self.dump_profile_combo, True, True, 0)
+
+        self.chk_compact_dump = Gtk.CheckButton(label="🗜️ Сжать код (без комментариев и дублей)")
+        self.chk_compact_dump.set_active(True)
+        opt_row.pack_start(self.chk_compact_dump, False, False, 0)
+
+        self.chk_split_dump = Gtk.CheckButton(label=f"✂️ Вписать в ≤{MAX_CHAT_PARTS} частей")
+        self.chk_split_dump.set_active(True)
+        opt_row.pack_start(self.chk_split_dump, False, False, 0)
+        card.pack_start(opt_row, False, False, 0)
+
+        btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        b_dump = Gtk.Button(label="📦 Собрать дамп сейчас")
+        b_dump.get_style_context().add_class("cream-btn")
+        b_dump.get_style_context().add_class("accent")
+        b_dump.connect("clicked", self._on_run_dump)
+
+        b_open_dir = Gtk.Button(label="📁 Папка дампов")
+        b_open_dir.get_style_context().add_class("cream-btn")
+        b_open_dir.connect(
+            "clicked",
+            lambda _b: (
+                os.makedirs(DUMP_DIR, exist_ok=True),
+                subprocess.Popen(["cream-files" if shutil.which("cream-files") else "xdg-open", DUMP_DIR]),
+            ),
+        )
+
+        self.dump_part_combo = Gtk.ComboBoxText()
+        self.dump_part_combo.append("full", "Весь дамп целиком")
+        self.dump_part_combo.set_active_id("full")
+
+        b_copy_dump = Gtk.Button(label="📋 Скопировать выбранное")
+        b_copy_dump.get_style_context().add_class("cream-btn")
+        b_copy_dump.connect("clicked", self._on_copy_selected_dump)
+
+        btn_row.pack_start(b_dump, False, False, 0)
+        btn_row.pack_start(b_open_dir, False, False, 0)
+        btn_row.pack_end(b_copy_dump, False, False, 0)
+        btn_row.pack_end(self.dump_part_combo, False, False, 0)
+        card.pack_start(btn_row, False, False, 0)
+        page.pack_start(card, False, False, 0)
+
+        sc = Gtk.ScrolledWindow()
+        self.dump_log = Gtk.TextView(editable=False)
+        self.dump_log.get_style_context().add_class("cream-textview")
+        self.dump_log.get_style_context().add_class("cream-mono-view")
+        sc.add(self.dump_log)
+        page.pack_start(sc, True, True, 0)
+
+        self.nb.append_page(page, Gtk.Label(label="2. Сделать дамп DE"))
+
+    def _on_run_dump(self, _b):
+        profile_key = self.dump_profile_combo.get_active_id() or "full"
+        do_split = self.chk_split_dump.get_active()
+        do_compact = self.chk_compact_dump.get_active()
+        self._log_to(
+            self.dump_log,
+            f"[*] Сборка дампа (профиль: {profile_key}, сжатие: {'да' if do_compact else 'нет'}, лимит: ≤{MAX_CHAT_PARTS} частей)...",
+            clear=True,
+        )
+        self.status_lbl.set_text("Создание дампа...")
+
+        def _worker():
+            try:
+                full_path, files_found, part_paths, skipped_dups = build_and_write_dumps(
+                    profile_key, do_split, compact_mode=do_compact, max_parts=MAX_CHAT_PARTS
+                )
+                self.last_dump_path = full_path
+                self.last_dump_parts = part_paths
+
+                full_kb = os.path.getsize(full_path) / 1024.0
+                self._log_to(self.dump_log, f"[+] Полный дамп: {full_path} ({full_kb:.1f} КБ)")
+                if skipped_dups:
+                    self._log_to(self.dump_log, f"[+] Отсеяно дубликатов файлов: {skipped_dups}")
+
+                if part_paths:
+                    self._log_to(self.dump_log, f"\n--- Созданы части для чата ({len(part_paths)} из {MAX_CHAT_PARTS} макс.) ---")
+                    for pp in part_paths:
+                        pkb = os.path.getsize(pp) / 1024.0
+                        self._log_to(self.dump_log, f"  • {os.path.basename(pp)} ({pkb:.1f} КБ)")
+
+                self._log_to(self.dump_log, f"\n--- Включено файлов ({len(files_found)}) ---")
+                for fp in files_found:
+                    self._log_to(self.dump_log, f"  • {fp}")
+
+                def _refresh_combo():
+                    self.dump_part_combo.remove_all()
+                    self.dump_part_combo.append(full_path, f"Весь файл ({full_kb:.0f} КБ)")
+                    for idx, pp in enumerate(part_paths, 1):
+                        pkb = os.path.getsize(pp) / 1024.0
+                        self.dump_part_combo.append(pp, f"Часть {idx}/{len(part_paths)} ({pkb:.0f} КБ)")
+                    self.dump_part_combo.set_active_id(part_paths[0] if part_paths else full_path)
+                    status_msg = (
+                        f"Дамп готов: {len(files_found)} файлов ({len(part_paths)} частей)"
+                        if part_paths
+                        else f"Дамп готов: {len(files_found)} файлов"
+                    )
+                    self.status_lbl.set_text(status_msg)
+                    return False
+
+                GLib.idle_add(_refresh_combo)
+            except Exception as exc:
+                self._log_to(self.dump_log, f"[-] Ошибка при сборке дампа: {exc}")
+                GLib.idle_add(self.status_lbl.set_text, "Ошибка сборки дампа")
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_copy_selected_dump(self, _b):
+        target = self.dump_part_combo.get_active_id()
+        if not target or not os.path.isfile(target):
+            target = self.last_dump_path
+        if not target or not os.path.isfile(target):
+            if os.path.isdir(DUMP_DIR):
+                files = sorted([os.path.join(DUMP_DIR, f) for f in os.listdir(DUMP_DIR) if f.endswith(".txt")], reverse=True)
+                if files:
+                    target = files[0]
+        if target and os.path.isfile(target):
+            with open(target, "r", encoding="utf-8", errors="ignore") as f:
+                txt = f.read()
+            cb = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+            cb.set_text(txt, -1)
+            cb.store()
+            self.status_lbl.set_text(f"Скопировано: {os.path.basename(target)} ({len(txt)} симв.)")
+        else:
+            self.status_lbl.set_text("Сначала создайте дамп")
+
+    def _build_github_tab(self):
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        page.set_border_width(10)
+
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        card.get_style_context().add_class("cream-card")
+
+        row1 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        row1.pack_start(Gtk.Label(label="Репозиторий:", xalign=0), False, False, 0)
+
+        self.repo_combo = Gtk.ComboBoxText()
+        for r in DEFAULT_REPOS:
+            if os.path.isdir(r):
+                self.repo_combo.append(r, r)
+        self.repo_combo.connect("changed", self._on_repo_combo_changed)
+        row1.pack_start(self.repo_combo, False, False, 0)
+
+        self.repo_entry = Gtk.Entry()
+        self.repo_entry.get_style_context().add_class("cream-entry")
+        self.repo_entry.set_text(next((p for p in DEFAULT_REPOS if os.path.isdir(p)), HOME))
+
+        b_browse = Gtk.Button(label="Обзор...")
+        b_browse.get_style_context().add_class("cream-btn")
+        b_browse.connect("clicked", self._on_browse_repo)
+
+        b_status = Gtk.Button(label="git status")
+        b_status.get_style_context().add_class("cream-btn")
+        b_status.connect("clicked", self._on_git_status)
+
+        row1.pack_start(self.repo_entry, True, True, 0)
+        row1.pack_start(b_browse, False, False, 0)
+        row1.pack_start(b_status, False, False, 0)
+        card.pack_start(row1, False, False, 0)
+
+        row2 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        row2.pack_start(Gtk.Label(label="Комментарий коммита:", xalign=0), False, False, 0)
+        self.commit_entry = Gtk.Entry()
+        self.commit_entry.get_style_context().add_class("cream-entry")
+        self.commit_entry.set_placeholder_text("Например: Обновлены терминал, виджеты и инструменты сборки")
+
+        b_push = Gtk.Button(label="🚀 Выгрузить на GitHub (barni0928)")
+        b_push.get_style_context().add_class("cream-btn")
+        b_push.get_style_context().add_class("accent")
+        b_push.connect("clicked", self._on_git_push)
+
+        row2.pack_start(self.commit_entry, True, True, 0)
+        row2.pack_start(b_push, False, False, 0)
+        card.pack_start(row2, False, False, 0)
+
+        page.pack_start(card, False, False, 0)
+
+        sc = Gtk.ScrolledWindow()
+        self.git_log = Gtk.TextView(editable=False)
+        self.git_log.get_style_context().add_class("cream-textview")
+        self.git_log.get_style_context().add_class("cream-mono-view")
+        sc.add(self.git_log)
+        page.pack_start(sc, True, True, 0)
+
+        self.nb.append_page(page, Gtk.Label(label="3. Выгрузить на GitHub"))
+
+    def _on_repo_combo_changed(self, combo):
+        val = combo.get_active_id()
+        if val:
+            self.repo_entry.set_text(val)
+            self._on_git_status(None)
+
+    def _on_browse_repo(self, _b):
+        dlg = Gtk.FileChooserDialog(title="Выберите папку git-репозитория", transient_for=self, action=Gtk.FileChooserAction.SELECT_FOLDER)
+        dlg.add_buttons("Отмена", Gtk.ResponseType.CANCEL, "Выбрать", Gtk.ResponseType.OK)
+        if dlg.run() == Gtk.ResponseType.OK:
+            self.repo_entry.set_text(dlg.get_filename())
+            self._on_git_status(None)
+        dlg.destroy()
+
+    def _on_git_status(self, _b):
+        repo = os.path.expanduser(self.repo_entry.get_text().strip())
+        if not os.path.isdir(os.path.join(repo, ".git")):
+            self._log_to(self.git_log, f"[-] В папке {repo} не найден .git репозиторий.", clear=True)
+            return
+        res = subprocess.run(["git", "-C", repo, "status", "-s"], capture_output=True, text=True)
+        branch = subprocess.run(["git", "-C", repo, "branch", "--show-current"], capture_output=True, text=True).stdout.strip()
+        out = res.stdout.strip() or "Нет незакоммиченных изменений (рабочее дерево чистое)."
+        self._log_to(self.git_log, f"=== Репозиторий: {repo} (ветка: {branch}) ===\n{out}", clear=True)
+
+    def _on_git_push(self, _b):
+        repo = os.path.expanduser(self.repo_entry.get_text().strip())
+        if not os.path.isdir(os.path.join(repo, ".git")):
+            self._log_to(self.git_log, f"[-] В папке {repo} не найден .git репозиторий.", clear=True)
+            return
+        msg = self.commit_entry.get_text().strip() or f"Update DE components ({datetime.datetime.now():%Y-%m-%d %H:%M})"
+        self._log_to(self.git_log, f"[*] Отправка {repo} на GitHub...", clear=True)
+        self.status_lbl.set_text("Выгрузка на GitHub...")
+
+        def _worker():
+            for cmd in [
+                ["git", "-C", repo, "add", "."],
+                ["git", "-C", repo, "commit", "-m", msg],
+                ["git", "-C", repo, "push", "origin", "HEAD"],
+            ]:
+                p = subprocess.run(cmd, capture_output=True, text=True)
+                if p.stdout:
+                    self._log_to(self.git_log, p.stdout.strip())
+                if p.stderr:
+                    self._log_to(self.git_log, p.stderr.strip())
+                if p.returncode != 0 and "nothing to commit" not in (p.stdout + p.stderr):
+                    GLib.idle_add(self.status_lbl.set_text, "Ошибка при выгрузке")
+                    return
+            GLib.idle_add(self.status_lbl.set_text, "Успешно выгружено на GitHub!")
+            self._log_to(self.git_log, "[+] Готово! Изменения отправлены на [https://github.com/barni0928](https://github.com/barni0928).")
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+
+if __name__ == "__main__":
+    win = CreamDevToolsWindow()
+    win.connect("destroy", Gtk.main_quit)
+    win.show_all()
+    Gtk.main()

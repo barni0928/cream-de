@@ -1,0 +1,73 @@
+#!/usr/bin/env python3
+import os, sys, json, subprocess
+sys.path.insert(0, "/usr/lib/cream-suite")
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk
+from cream_theme import apply_cream_style
+
+class CreamDocs(Gtk.Window):
+    def __init__(self):
+        super().__init__(title="Cream Docs — Просмотрщик документов")
+        self.set_default_size(880, 600)
+        apply_cream_style(self)
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        root.set_border_width(12)
+        self.add(root)
+
+        bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        bar.get_style_context().add_class("cream-header-card")
+        b_open = Gtk.Button(label="Открыть файл")
+        b_open.get_style_context().add_class("cream-btn")
+        b_open.get_style_context().add_class("accent")
+        b_open.connect("clicked", self._open_dialog)
+        self.path_lbl = Gtk.Label(label="Выберите текстовый, JSON, PDF или DOCX файл", xalign=0)
+        self.path_lbl.get_style_context().add_class("cream-subtitle")
+        bar.pack_start(b_open, False, False, 0)
+        bar.pack_start(self.path_lbl, True, True, 0)
+        root.pack_start(bar, False, False, 0)
+
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        card.get_style_context().add_class("cream-card")
+        self.tv = Gtk.TextView(editable=False, wrap_mode=Gtk.WrapMode.WORD_CHAR)
+        self.tv.get_style_context().add_class("cream-textview")
+        sc = Gtk.ScrolledWindow()
+        sc.add(self.tv)
+        card.pack_start(sc, True, True, 0)
+        root.pack_start(card, True, True, 0)
+
+    def _open_dialog(self, _b):
+        dlg = Gtk.FileChooserDialog(title="Открыть документ", transient_for=self, action=Gtk.FileChooserAction.OPEN)
+        dlg.add_buttons("Отмена", Gtk.ResponseType.CANCEL, "Открыть", Gtk.ResponseType.OK)
+        if dlg.run() == Gtk.ResponseType.OK:
+            self._load_file(dlg.get_filename())
+        dlg.destroy()
+
+    def _load_file(self, path):
+        if not path or not os.path.isfile(path): return
+        self.path_lbl.set_text(path)
+        ext = os.path.splitext(path)[1].lower()
+        txt = ""
+        if ext == ".json":
+            try:
+                with open(path, "r", encoding="utf-8") as f_j:
+                    txt = json.dumps(json.load(f_j), ensure_ascii=False, indent=2)
+            except Exception as e: txt = str(e)
+        elif ext == ".pdf":
+            try:
+                r = subprocess.run(["pdftotext", path, "-"], capture_output=True, text=True)
+                txt = r.stdout or "Установите poppler-utils (pdftotext) для чтения PDF."
+            except FileNotFoundError:
+                txt = "Установите poppler-utils (pdftotext) для чтения PDF."
+        else:
+            try:
+                with open(path, "r", encoding="utf-8", errors="replace") as f_t:
+                    txt = f_t.read()
+            except Exception as e: txt = str(e)
+        self.tv.get_buffer().set_text(txt)
+
+if __name__ == "__main__":
+    w = CreamDocs()
+    w.connect("destroy", Gtk.main_quit)
+    w.show_all()
+    Gtk.main()

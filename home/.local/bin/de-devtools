@@ -1,0 +1,137 @@
+#!/bin/bash
+PROJECT_DIRS=(
+  "$HOME/Projects"
+  "$HOME/tablet-bevel-shell"
+  "$HOME/cream-suite"
+  "$HOME/game-vault-gtk"
+  "$HOME/debian-store"
+  "$HOME/.local/bin"
+  "/usr/lib/cream-suite"
+  "/usr/lib/tablet-bevel-shell"
+  "/usr/lib/game-vault"
+  "/usr/lib/game-vault-gtk"
+  "/usr/lib/debian-store"
+  "/usr/share/game-vault"
+  "/usr/share/debian-store"
+  "/usr/local/bin"
+)
+CONFIG_DIRS=(
+  "$HOME/.config/openbox"
+  "$HOME/.config/picom"
+  "$HOME/.config/gtk-3.0"
+  "$HOME/.config/gtk-4.0"
+  "$HOME/.config/qt5ct"
+  "$HOME/.config/qt6ct"
+  "$HOME/.config/tablet-bevel-shell"
+  "$HOME/.config/game-vault"
+  "$HOME/.config/debian-store"
+)
+THEME_DIRS=("$HOME/.themes" "$HOME/.local/share/themes")
+DUMP_DIR="$HOME/de-dumps"
+mkdir -p "$DUMP_DIR"
+
+case "$1" in
+  dump)
+    TIMESTAMP=$(date +"%Y%m%d_%H%M%S")
+    OUT_FILE="$DUMP_DIR/de_dump_$TIMESTAMP.txt"
+    echo "=== SYSTEM & DE DUMP ($TIMESTAMP) ===" > "$OUT_FILE"
+    echo "OS: $(lsb_release -ds 2>/dev/null || grep PRETTY_NAME /etc/os-release | cut -d= -f2)" >> "$OUT_FILE"
+    echo "Kernel: $(uname -r)" >> "$OUT_FILE"
+    echo -e "\n========================================\n" >> "$OUT_FILE"
+
+    dump_file() {
+      local filepath="$1"
+      if [[ "$filepath" == *".git/"* ]] || [[ "$filepath" == *"__pycache__"* ]] || [[ "$filepath" == *".bak" ]] || [[ "$filepath" == *".png" ]] || [[ "$filepath" == *".jpg" ]] || [[ "$filepath" == *".svg" ]]; then
+        return
+      fi
+      if grep -qI . "$filepath" 2>/dev/null; then
+        echo "=== FILE: $filepath ===" >> "$OUT_FILE"
+        cat "$filepath" >> "$OUT_FILE"
+        echo -e "\n=== END FILE ===\n" >> "$OUT_FILE"
+      fi
+    }
+
+    echo "[*] Сбор конфигов и стилей GTK/Qt/WM/DE..."
+    for dir in "${CONFIG_DIRS[@]}" "${THEME_DIRS[@]}"; do
+      if [ -d "$dir" ]; then
+        find "$dir" -maxdepth 4 -type f | sort | while read -r file; do
+          dump_file "$file"
+        done
+      fi
+    done
+
+    echo "[*] Сбор исходников оболочки, утилит, лаунчера и магазина..."
+    for dir in "${PROJECT_DIRS[@]}"; do
+      if [ -d "$dir" ]; then
+        find "$dir" -maxdepth 4 -type f \( -name "*.py" -o -name "*.sh" -o -name "*.css" -o -name "*.xml" -o -name "*.conf" -o -name "*.json" -o -name "*.lua" -o -name "*.desktop" -o ! -name "*.*" \) | sort | while read -r file; do
+          dump_file "$file"
+        done
+      fi
+    done
+
+    for sysbin in /usr/bin/game-vault* /usr/bin/debian-store* /usr/bin/cream-* /usr/bin/tablet-bevel*; do
+      if [ -f "$sysbin" ]; then
+        dump_file "$sysbin"
+      fi
+    done
+
+    echo "[+] Дамп готов: $OUT_FILE ($(du -h "$OUT_FILE" | cut -f1))"
+    ;;
+  apply)
+    TMP_IN="/tmp/de_apply_buffer.txt"
+    if [ -n "$2" ] && [ -f "$2" ]; then
+      cp "$2" "$TMP_IN"
+    elif command -v xclip &>/dev/null; then
+      xclip -o -selection clipboard > "$TMP_IN"
+    elif command -v wl-paste &>/dev/null; then
+      wl-paste > "$TMP_IN"
+    else
+      echo "[-] Ошибка: не найден xclip/wl-paste и не указан файл."
+      exit 1
+    fi
+    if ! grep -q "=== FILE:" "$TMP_IN"; then
+      echo "[-] В буфере обмена не найдены блоки '=== FILE: /путь/к/файлу ==='."
+      exit 1
+    fi
+    echo "[*] Применение файлов из буфера..."
+    python3 - << 'PY'
+import os, re, shutil
+with open("/tmp/de_apply_buffer.txt", "r", encoding="utf-8", errors="ignore") as f:
+    content = f.read()
+pattern = re.compile(r"=== FILE:\s*(.+?)\s*===\n(.*?)\n=== END FILE ===", re.DOTALL)
+matches = pattern.findall(content)
+if not matches:
+    print("[-] Не удалось распарсить блоки. Проверь формат === FILE: ... === и === END FILE ===")
+    raise SystemExit(1)
+for filepath, code in matches:
+    filepath = os.path.expanduser(filepath.strip())
+    os.makedirs(os.path.dirname(filepath), exist_ok=True)
+    if os.path.exists(filepath):
+        shutil.copy2(filepath, filepath + ".bak")
+    with open(filepath, "w", encoding="utf-8") as out:
+        out.write(code)
+    if filepath.endswith((".sh", ".py")) or "/bin/" in filepath:
+        os.chmod(filepath, 0o755)
+    print(f"[+] Обновлен: {filepath} (бэкап: {filepath}.bak)")
+PY
+    rm -f "$TMP_IN"
+    ;;
+  push)
+    REPO_DIR="${2:-.}"
+    MSG="${3:-Update DE components $(date +'%Y-%m-%d %H:%M')}"
+    if [ ! -d "$REPO_DIR/.git" ]; then
+      echo "[-] В директории $REPO_DIR нет git-репозитория."
+      exit 1
+    fi
+    cd "$REPO_DIR" || exit 1
+    echo "[*] Выгрузка $REPO_DIR в GitHub (barni0928)..."
+    git add .
+    git commit -m "$MSG"
+    git push origin HEAD
+    echo "[+] Выгрузка завершена!"
+    ;;
+  *)
+    echo "Использование: de-devtools {dump | apply [файл] | push [папка_репо] [сообщение]}"
+    exit 1
+    ;;
+esac

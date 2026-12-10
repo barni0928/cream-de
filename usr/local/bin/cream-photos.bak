@@ -1,0 +1,78 @@
+#!/usr/bin/env python3
+import os, sys, subprocess
+sys.path.insert(0, "/usr/lib/cream-suite")
+import gi
+gi.require_version("Gtk", "3.0")
+gi.require_version("GdkPixbuf", "2.0")
+from gi.repository import Gtk, GdkPixbuf
+from cream_theme import apply_cream_style
+
+class CreamPhotos(Gtk.Window):
+    def __init__(self):
+        super().__init__(title="Cream Photos — Просмотр изображений")
+        self.set_default_size(900, 620)
+        apply_cream_style(self)
+        self.cur_path = None
+        self.angle = 0
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        root.set_border_width(12)
+        self.add(root)
+
+        bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        bar.get_style_context().add_class("cream-header-card")
+        for lbl, fn, cls in [("Открыть фото", self._open_img, "accent"), ("Повернуть 90°", self._rotate, ""), ("Сделать обоями", self._set_wall, "")]:
+            b = Gtk.Button(label=lbl)
+            b.get_style_context().add_class("cream-btn")
+            if cls: b.get_style_context().add_class(cls)
+            b.connect("clicked", fn)
+            bar.pack_start(b, False, False, 0)
+        root.pack_start(bar, False, False, 0)
+
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        card.get_style_context().add_class("cream-card")
+        self.img = Gtk.Image()
+        card.pack_start(self.img, True, True, 0)
+        root.pack_start(card, True, True, 0)
+
+    def _open_img(self, _b):
+        dlg = Gtk.FileChooserDialog(title="Открыть изображение", transient_for=self, action=Gtk.FileChooserAction.OPEN)
+        dlg.add_buttons("Отмена", Gtk.ResponseType.CANCEL, "Открыть", Gtk.ResponseType.OK)
+        if dlg.run() == Gtk.ResponseType.OK:
+            self.cur_path = dlg.get_filename()
+            self.angle = 0
+            self._render()
+        dlg.destroy()
+
+    def _rotate(self, _b):
+        if self.cur_path:
+            self.angle = (self.angle + 90) % 360
+            self._render()
+
+    def _set_wall(self, _b):
+        if self.cur_path:
+            cfg = os.path.expanduser("~/.config/tablet-bevel-shell/layout.json")
+            import json
+            with open(cfg, "r", encoding="utf-8") as f_in:
+                data = json.load(f_in) if os.path.isfile(cfg) else {}
+            data["wallpaper"] = self.cur_path
+            with open(cfg, "w", encoding="utf-8") as f_out:
+                json.dump(data, f_out, ensure_ascii=False, indent=2)
+            subprocess.Popen(["pkill", "-SIGUSR1", "-f", "/usr/lib/tablet-bevel-shell/shell.py"])
+
+    def _render(self):
+        try:
+            pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(self.cur_path, 820, 480, True)
+        except Exception as exc:
+            if hasattr(self, "info_lbl"): self.info_lbl.set_text(f"Ошибка изображения: {exc}")
+            return
+        if self.angle == 90: pb = pb.rotate_simple(GdkPixbuf.PixbufRotation.CLOCKWISE)
+        elif self.angle == 180: pb = pb.rotate_simple(GdkPixbuf.PixbufRotation.UPSIDEDOWN)
+        elif self.angle == 270: pb = pb.rotate_simple(GdkPixbuf.PixbufRotation.COUNTERCLOCKWISE)
+        self.img.set_from_pixbuf(pb)
+
+if __name__ == "__main__":
+    w = CreamPhotos()
+    w.connect("destroy", Gtk.main_quit)
+    w.show_all()
+    Gtk.main()

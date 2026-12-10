@@ -1,0 +1,553 @@
+#!/usr/bin/env python3
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+gi.require_version("Vte", "2.91")
+gi.require_version("Pango", "1.0")
+from gi.repository import Gtk, Gdk, Vte, GLib, Pango
+
+sys.path.insert(0, "/usr/lib/cream-suite")
+try:
+    from cream_theme import apply_cream_style, safe_read_json, atomic_write_json
+except Exception:
+    def apply_cream_style(_w):
+        pass
+    def safe_read_json(_p, d):
+        return d
+    def atomic_write_json(_p, _d):
+        pass
+
+CFG_FILE = os.path.expanduser("~/.config/tablet-bevel-shell/terminal.json")
+
+
+def _rgba(h):
+    c = Gdk.RGBA()
+    c.parse(h)
+    return c
+
+
+THEMES = {
+    "cream": {
+        "name": "Cream Paper",
+        "fg": "#241F18",
+        "bg": "#FAF6EE",
+        "palette": [
+            "#2B2620", "#B83A2D", "#3D7A4A", "#9C6B19",
+            "#2D5F8A", "#7D4978", "#2B7375", "#DFD6C3",
+            "#5C5346", "#D1493B", "#4F965E", "#BD8322",
+            "#3D79AD", "#9A5B94", "#3B8F91", "#FFFDF8",
+        ],
+    },
+    "espresso": {
+        "name": "Espresso Dark",
+        "fg": "#F2E8D5",
+        "bg": "#1F1914",
+        "palette": [
+            "#2B231D", "#E06C5A", "#7BB662", "#E5B567",
+            "#6CA0DC", "#B48EAD", "#68B0AB", "#D8CAB8",
+            "#5A4D41", "#F28270", "#94CC7A", "#F5C97B",
+            "#84B8F0", "#C9A5C2", "#82C9C4", "#FFFBF2",
+        ],
+    },
+    "solar": {
+        "name": "Solarized Warm",
+        "fg": "#473D31",
+        "bg": "#FDF6E3",
+        "palette": [
+            "#073642", "#DC322F", "#859900", "#B58900",
+            "#268BD2", "#D33682", "#2AA198", "#EEE8D5",
+            "#002B36", "#CB4B16", "#586E75", "#657B83",
+            "#839496", "#6C71C4", "#93A1A1", "#FDF6E3",
+        ],
+    },
+}
+
+CSS = b"""
+window.cterm { background: #F4EFE4; }
+.cbar { background: #EFE8D8; border-bottom: 1px solid #C8BFA9; padding: 6px; }
+.cbtn {
+    background: linear-gradient(to bottom, #FFFDF8, #EAE0CC);
+    color: #2A251E;
+    border: 1px solid #A39880;
+    border-radius: 7px;
+    padding: 4px 9px;
+    font-weight: 600;
+}
+.cbtn:hover { background: #FFFFFF; border-color: #BD762B; }
+notebook > header { background: #EAE2D0; }
+notebook > header > tabs > tab:checked { background: #FFFDF8; font-weight: 700; }
+"""
+
+URL_REGEX = r"(https?|ftp)://[^\s'\"<>()\[\]]+"
+
+
+class CreamTerminalWindow(Gtk.Window):
+    def __init__(self, exec_argv=None, workdir=None):
+        super().__init__(title="Cream Terminal")
+        self.set_default_size(960, 580)
+        self.set_icon_name("utilities-terminal")
+        self.get_style_context().add_class("cterm")
+        apply_cream_style(self)
+
+        pr = Gtk.CssProvider()
+        pr.load_from_data(CSS)
+        Gtk.StyleContext.add_provider_for_screen(
+            Gdk.Screen.get_default(), pr, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+
+        self.cfg = safe_read_json(CFG_FILE, {"theme": "cream", "font_size": 11})
+        if not isinstance(self.cfg, dict):
+            self.cfg = {"theme": "cream", "font_size": 11}
+        self.theme_id = self.cfg.get("theme", "cream")
+        if self.theme_id not in THEMES:
+            self.theme_id = "cream"
+        self.font_size = int(self.cfg.get("font_size", 11))
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        self.add(box)
+
+        bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+        bar.get_style_context().add_class("cbar")
+        box.pack_start(bar, False, False, 0)
+
+        left_btns = [
+            ("+ Вкладка", lambda _b: self.add_tab()),
+            ("Дубль", lambda _b: self.duplicate_tab()),
+            ("Копировать", lambda _b: self.copy_sel()),
+            ("Вставить (1 стр.)", lambda _b: self.paste_1line()),
+            ("Вставить", lambda _b: self.paste_raw()),
+            ("Поиск", lambda _b: self.toggle_find()),
+            ("Очистить", lambda _b: self.clear_term()),
+        ]
+        for lbl, fn in left_btns:
+            b = Gtk.Button(label=lbl)
+            b.get_style_context().add_class("cbtn")
+            b.connect("clicked", fn)
+            bar.pack_start(b, False, False, 0)
+
+        # Кнопка открытия текущей папки в Cream Files
+        b_files = Gtk.Button(label="📁 Папка")
+        b_files.get_style_context().add_class("cbtn")
+        b_files.set_tooltip_text("Открыть рабочую директорию в Cream Files")
+        b_files.connect("clicked", lambda _b: self.open_cwd_in_files())
+        bar.pack_start(b_files, False, False, 0)
+
+        # Сниппеты DE
+        b_snip = Gtk.Button(label="⚡ DE ▾")
+        b_snip.get_style_context().add_class("cbtn")
+        b_snip.connect("clicked", self._show_snippets_menu)
+        bar.pack_end(b_snip, False, False, 0)
+
+        # Выбор темы терминала
+        self.theme_combo = Gtk.ComboBoxText()
+        for tid, tmeta in THEMES.items():
+            self.theme_combo.append(tid, tmeta["name"])
+        self.theme_combo.set_active_id(self.theme_id)
+        self.theme_combo.connect("changed", self._on_theme_changed)
+        bar.pack_end(self.theme_combo, False, False, 0)
+
+        # Масштаб шрифта
+        for lbl, delta in [("A+", 1), ("A-", -1)]:
+            zb = Gtk.Button(label=lbl)
+            zb.get_style_context().add_class("cbtn")
+            zb.connect("clicked", lambda _b, d=delta: self.change_font_size(d))
+            bar.pack_end(zb, False, False, 0)
+
+        # Панель поиска
+        self.fbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.fbar.set_border_width(6)
+        self.fbar.set_no_show_all(True)
+        box.pack_start(self.fbar, False, False, 0)
+
+        self.fentry = Gtk.Entry()
+        self.fentry.set_placeholder_text("Найти в терминале (Enter — далее, Esc — закрыть)...")
+        self.fentry.connect("activate", lambda _e: self.find_step(True))
+        self.fentry.connect("key-press-event", lambda _w, ev: (self.fbar.hide(), True)[1] if ev.keyval == Gdk.KEY_Escape else False)
+        self.fbar.pack_start(self.fentry, True, True, 0)
+
+        for lbl, d in [("▲ Назад", False), ("▼ Вперёд", True)]:
+            b = Gtk.Button(label=lbl)
+            b.get_style_context().add_class("cbtn")
+            b.connect("clicked", lambda _b, fwd=d: self.find_step(fwd))
+            self.fbar.pack_start(b, False, False, 0)
+
+        b_fclose = Gtk.Button(label="✕")
+        b_fclose.get_style_context().add_class("cbtn")
+        b_fclose.connect("clicked", lambda _b: self.fbar.hide())
+        self.fbar.pack_start(b_fclose, False, False, 0)
+
+        self.nb = Gtk.Notebook()
+        self.nb.set_scrollable(True)
+        self.nb.connect("switch-page", self._on_tab_switched)
+        box.pack_start(self.nb, True, True, 0)
+
+        self.add_tab(cwd=workdir, argv=exec_argv)
+
+    def _save_cfg(self):
+        self.cfg["theme"] = self.theme_id
+        self.cfg["font_size"] = self.font_size
+        atomic_write_json(CFG_FILE, self.cfg)
+
+    def _apply_theme_to_vte(self, t: Vte.Terminal):
+        th = THEMES.get(self.theme_id, THEMES["cream"])
+        t.set_colors(_rgba(th["fg"]), _rgba(th["bg"]), [_rgba(x) for x in th["palette"]])
+        t.set_font(Pango.FontDescription.from_string(f"JetBrains Mono {self.font_size}"))
+
+    def _on_theme_changed(self, combo):
+        tid = combo.get_active_id()
+        if tid and tid in THEMES:
+            self.theme_id = tid
+            self._save_cfg()
+            for t in self._all_terminals():
+                self._apply_theme_to_vte(t)
+
+    def change_font_size(self, delta: int = 0, absolute: int = None):
+        if absolute is not None:
+            self.font_size = absolute
+        else:
+            self.font_size = max(7, min(28, self.font_size + delta))
+        self._save_cfg()
+        for t in self._all_terminals():
+            t.set_font(Pango.FontDescription.from_string(f"JetBrains Mono {self.font_size}"))
+
+    def _all_terminals(self):
+        res = []
+        for i in range(self.nb.get_n_pages()):
+            pg = self.nb.get_nth_page(i)
+            if pg:
+                t = next((c for c in pg.get_children() if isinstance(c, Vte.Terminal)), None)
+                if t:
+                    res.append(t)
+        return res
+
+    def _get_term_cwd(self, t: Vte.Terminal) -> str:
+        if t is not None:
+            uri = t.get_current_directory_uri()
+            if uri and uri.startswith("file://"):
+                try:
+                    p, _ = GLib.filename_from_uri(uri)
+                    if p and os.path.isdir(p):
+                        return p
+                except Exception:
+                    pass
+            pid = getattr(t, "_child_pid", None)
+            if pid:
+                proc_cwd = f"/proc/{pid}/cwd"
+                if os.path.exists(proc_cwd):
+                    try:
+                        real_cwd = os.path.realpath(proc_cwd)
+                        if os.path.isdir(real_cwd):
+                            return real_cwd
+                    except Exception:
+                        pass
+        return os.path.expanduser("~")
+
+    def open_cwd_in_files(self):
+        cwd = self._get_term_cwd(self.cur())
+        fm = "cream-files" if shutil.which("cream-files") else "xdg-open"
+        subprocess.Popen([fm, cwd], start_new_session=True)
+
+    def _vte(self, cwd=None, argv=None):
+        t = Vte.Terminal()
+        t.set_scroll_on_output(True)
+        t.set_scroll_on_keystroke(True)
+        t.set_scrollback_lines(-1)
+        t.set_audible_bell(False)
+        self._apply_theme_to_vte(t)
+
+        try:
+            rx = Vte.Regex.new_for_match(URL_REGEX, -1, 0)
+            tag = t.match_add_regex(rx, 0)
+            t.match_set_cursor_name(tag, "hand2")
+        except Exception:
+            pass
+
+        t.connect("key-press-event", self._on_key)
+        t.connect("button-press-event", self._on_btn)
+        t.connect("scroll-event", self._on_scroll)
+        t.connect("window-title-changed", self._on_vte_title_changed)
+        t.connect("child-exited", self._on_child_exited)
+
+        cmd = argv if argv else [os.environ.get("SHELL") or "/bin/bash"]
+
+        def _on_spawned(_term, pid, _err):
+            t._child_pid = pid
+
+        t.spawn_async(
+            Vte.PtyFlags.DEFAULT,
+            cwd or os.path.expanduser("~"),
+            cmd,
+            None,
+            GLib.SpawnFlags.SEARCH_PATH,
+            None,
+            None,
+            -1,
+            None,
+            _on_spawned,
+        )
+        return t
+
+    def add_tab(self, title=None, cwd=None, argv=None):
+        hb = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        t = self._vte(cwd=cwd, argv=argv)
+        hb.pack_start(t, True, True, 0)
+        hb.pack_start(
+            Gtk.Scrollbar(orientation=Gtk.Orientation.VERTICAL, adjustment=t.get_vadjustment()),
+            False, False, 0,
+        )
+
+        tl = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        lbl = Gtk.Label(label=title or f"Shell {self.nb.get_n_pages() + 1}")
+        lbl.set_max_width_chars(24)
+        lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        t._tab_label = lbl
+        t._custom_title = bool(title)
+        t._page_box = hb
+
+        tl.pack_start(lbl, False, False, 0)
+        cb = Gtk.Button(label="×")
+        cb.set_relief(Gtk.ReliefStyle.NONE)
+        cb.connect("clicked", lambda _b, w=hb: self.close_tab(w))
+        tl.pack_start(cb, False, False, 0)
+        tl.show_all()
+
+        p = self.nb.append_page(hb, tl)
+        self.nb.set_tab_reorderable(hb, True)
+        hb.show_all()
+        self.nb.set_current_page(p)
+        t.grab_focus()
+
+    def duplicate_tab(self):
+        cwd = self._get_term_cwd(self.cur())
+        self.add_tab(cwd=cwd)
+
+    def _on_vte_title_changed(self, t: Vte.Terminal):
+        if getattr(t, "_custom_title", False):
+            return
+        raw = t.get_window_title() or ""
+        short = raw.split(":")[-1].strip() if ":" in raw else raw.strip()
+        if short and hasattr(t, "_tab_label"):
+            t._tab_label.set_text(os.path.basename(short) or short)
+        if t is self.cur() and raw:
+            self.set_title(f"Cream Terminal — {raw}")
+
+    def _on_tab_switched(self, _nb, page, _idx):
+        t = next((c for c in page.get_children() if isinstance(c, Vte.Terminal)), None)
+        if t:
+            wt = t.get_window_title()
+            self.set_title(f"Cream Terminal — {wt}" if wt else "Cream Terminal")
+
+    def _on_child_exited(self, t: Vte.Terminal, _status):
+        pb = getattr(t, "_page_box", None)
+        if pb:
+            self.close_tab(pb)
+
+    def close_tab(self, w):
+        if self.nb.get_n_pages() <= 1:
+            self.destroy()
+        else:
+            i = self.nb.page_num(w)
+            if i != -1:
+                self.nb.remove_page(i)
+
+    def rename_current_tab(self):
+        t = self.cur()
+        if not t or not hasattr(t, "_tab_label"):
+            return
+        dlg = Gtk.Dialog(title="Переименовать вкладку", transient_for=self, modal=True)
+        dlg.add_buttons("Отмена", Gtk.ResponseType.CANCEL, "ОК", Gtk.ResponseType.OK)
+        ent = Gtk.Entry()
+        ent.set_text(t._tab_label.get_text())
+        ent.set_margin_top(10)
+        ent.set_margin_bottom(10)
+        ent.set_margin_start(12)
+        ent.set_margin_end(12)
+        ent.connect("activate", lambda _e: dlg.response(Gtk.ResponseType.OK))
+        dlg.get_content_area().add(ent)
+        dlg.show_all()
+        if dlg.run() == Gtk.ResponseType.OK:
+            val = ent.get_text().strip()
+            if val:
+                t._tab_label.set_text(val)
+                t._custom_title = True
+        dlg.destroy()
+
+    def cur(self):
+        i = self.nb.get_current_page()
+        if i < 0:
+            return None
+        pg = self.nb.get_nth_page(i)
+        return next((c for c in pg.get_children() if isinstance(c, Vte.Terminal)), None) if pg else None
+
+    def copy_sel(self):
+        t = self.cur()
+        if t and t.get_has_selection():
+            t.copy_clipboard_format(Vte.Format.TEXT)
+
+    def _feed(self, t, b, sz=4096):
+        mv = memoryview(b)
+        tot = len(mv)
+        pos = [0]
+
+        def step():
+            if pos[0] >= tot:
+                return False
+            nxt = min(pos[0] + sz, tot)
+            t.feed_child(bytes(mv[pos[0]:nxt]))
+            pos[0] = nxt
+            return pos[0] < tot
+
+        GLib.idle_add(step)
+
+    def paste_1line(self):
+        t = self.cur()
+        txt = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).wait_for_text()
+        if t and txt:
+            self._feed(t, txt.replace("\r\n", " ").replace("\n", " ").replace("\r", " ").encode("utf-8"))
+
+    def paste_raw(self):
+        t = self.cur()
+        txt = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).wait_for_text()
+        if t and txt is not None:
+            self._feed(t, txt.encode("utf-8"))
+
+    def clear_term(self):
+        t = self.cur()
+        if t:
+            t.feed_child(b"\x1b[2J\x1b[H")
+
+    def reset_term(self):
+        t = self.cur()
+        if t:
+            t.reset(True, True)
+
+    def toggle_find(self):
+        if self.fbar.get_visible():
+            self.fbar.hide()
+        else:
+            self.fbar.show()
+            self.fentry.grab_focus()
+
+    def find_step(self, fwd):
+        t = self.cur()
+        q = self.fentry.get_text()
+        if t and q and hasattr(t, "set_search_regex"):
+            t.set_search_regex(GLib.Regex.new(GLib.Regex.escape_string(q), 0, 0), 0)
+            t.search_find_next() if fwd else t.search_find_previous()
+
+    def _show_snippets_menu(self, btn):
+        menu = Gtk.Menu()
+        snippets = [
+            ("📦 Сделать полный дамп DE (de-devtools dump)", "de-devtools dump\n"),
+            ("🛠 Открыть Cream DevStudio", "cream-devtools &\n"),
+            ("🔄 Перезагрузить Tablet Bevel Shell", "pkill -SIGUSR1 -f /usr/lib/tablet-bevel-shell/shell.py\n"),
+            ("📊 Системный монитор (htop / top)", "htop || top\n"),
+            ("🌐 Сетевые интерфейсы (ip -c a)", "ip -c a\n"),
+            ("📜 Лог системного журнала (journalctl -n 40)", "journalctl -n 40 --no-pager\n"),
+        ]
+        for label, cmd in snippets:
+            it = Gtk.MenuItem(label=label)
+            it.connect("activate", lambda _m, c=cmd: self.cur() and self._feed(self.cur(), c.encode("utf-8")))
+            menu.append(it)
+        menu.show_all()
+        menu.popup_at_widget(btn, Gdk.Gravity.SOUTH_WEST, Gdk.Gravity.NORTH_WEST, None)
+
+    def _on_scroll(self, _w, ev):
+        if ev.state & Gdk.ModifierType.CONTROL_MASK:
+            if ev.direction == Gdk.ScrollDirection.UP:
+                self.change_font_size(1)
+                return True
+            if ev.direction == Gdk.ScrollDirection.DOWN:
+                self.change_font_size(-1)
+                return True
+        return False
+
+    def _on_key(self, _w, ev):
+        m = ev.state & Gtk.accelerator_get_default_mod_mask()
+        k = Gdk.keyval_to_lower(ev.keyval)
+        if m == (Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.SHIFT_MASK):
+            if k == Gdk.KEY_c:
+                self.copy_sel()
+                return True
+            if k == Gdk.KEY_v:
+                self.paste_1line()
+                return True
+            if k == Gdk.KEY_t:
+                self.duplicate_tab()
+                return True
+            if k == Gdk.KEY_w:
+                t = self.cur()
+                if t and hasattr(t, "_page_box"):
+                    self.close_tab(t._page_box)
+                return True
+            if k == Gdk.KEY_f:
+                self.toggle_find()
+                return True
+            if k in (Gdk.KEY_plus, Gdk.KEY_equal):
+                self.change_font_size(1)
+                return True
+        elif m == Gdk.ModifierType.CONTROL_MASK:
+            if k in (Gdk.KEY_plus, Gdk.KEY_equal, Gdk.KEY_KP_Add):
+                self.change_font_size(1)
+                return True
+            if k in (Gdk.KEY_minus, Gdk.KEY_KP_Subtract):
+                self.change_font_size(-1)
+                return True
+            if k in (Gdk.KEY_0, Gdk.KEY_KP_0):
+                self.change_font_size(absolute=11)
+                return True
+        return False
+
+    def _on_btn(self, t, ev):
+        if ev.type == Gdk.EventType.BUTTON_PRESS and ev.button == 1 and (ev.state & Gdk.ModifierType.CONTROL_MASK):
+            try:
+                res = t.match_check_event(ev)
+                if res and res[0]:
+                    subprocess.Popen(["xdg-open", res[0]], start_new_session=True)
+                    return True
+            except Exception:
+                pass
+        if ev.type == Gdk.EventType.BUTTON_PRESS and ev.button == 3:
+            menu = Gtk.Menu()
+            items = [
+                ("Копировать", self.copy_sel, bool(t and t.get_has_selection())),
+                ("Вставить без Enter", self.paste_1line, True),
+                ("Вставить как есть", self.paste_raw, True),
+                (None, None, False),
+                ("Новая вкладка здесь", self.duplicate_tab, True),
+                ("Переименовать вкладку...", self.rename_current_tab, True),
+                ("Открыть папку в Cream Files", self.open_cwd_in_files, True),
+                (None, None, False),
+                ("Очистить экран", self.clear_term, True),
+                ("Полный сброс терминала", self.reset_term, True),
+            ]
+            for lbl, fn, en in items:
+                if lbl is None:
+                    menu.append(Gtk.SeparatorMenuItem())
+                    continue
+                it = Gtk.MenuItem(label=lbl)
+                it.set_sensitive(en)
+                it.connect("activate", lambda _m, f=fn: f())
+                menu.append(it)
+            menu.show_all()
+            menu.popup_at_pointer(ev)
+            return True
+        return False
+
+
+if __name__ == "__main__":
+    exec_argv = None
+    if "-e" in sys.argv:
+        idx = sys.argv.index("-e")
+        if idx + 1 < len(sys.argv):
+            exec_argv = sys.argv[idx + 1:]
+    w = CreamTerminalWindow(exec_argv=exec_argv)
+    w.connect("destroy", Gtk.main_quit)
+    w.show_all()
+    Gtk.main()

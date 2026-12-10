@@ -1,0 +1,504 @@
+#!/usr/bin/env python3
+import datetime
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+gi.require_version("Pango", "1.0")
+from gi.repository import Gtk, Gdk, Pango
+
+sys.path.insert(0, "/usr/lib/cream-suite")
+try:
+    from cream_theme import apply_cream_style
+except Exception:
+    def apply_cream_style(_w):
+        pass
+
+
+def _fmt_size(path):
+    try:
+        if os.path.isdir(path):
+            return f"{len(os.listdir(path))} эл."
+        sz = os.path.getsize(path)
+        for unit in ("Б", "КБ", "МБ", "ГБ"):
+            if sz < 1024 or unit == "ГБ":
+                return f"{sz:.0f} {unit}" if unit == "Б" else f"{sz:.1f} {unit}"
+            sz /= 1024.0
+    except Exception:
+        return ""
+
+
+class CreamFilesWindow(Gtk.Window):
+    def __init__(self, start_dir=None):
+        super().__init__(title="Файлы — Cream Files")
+        self.set_default_size(1080, 680)
+        self.set_icon_name("system-file-manager")
+        apply_cream_style(self)
+
+        home = os.path.expanduser("~") or "/"
+        initial = os.path.abspath(start_dir) if (start_dir and os.path.isdir(start_dir)) else home
+        self.current_dir = initial
+        self.history = [initial]
+        self.hist_idx = 0
+        self.view_mode = "grid"
+        self.show_hidden = False
+        self.clipboard_paths = []
+        self.clipboard_op = None
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        root.set_border_width(12)
+        self.add(root)
+
+        nav_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        nav_bar.get_style_context().add_class("cream-header-card")
+
+        self.back_btn = Gtk.Button(label="◀")
+        self.back_btn.get_style_context().add_class("cream-btn")
+        self.back_btn.connect("clicked", self._go_back)
+
+        self.fwd_btn = Gtk.Button(label="▶")
+        self.fwd_btn.get_style_context().add_class("cream-btn")
+        self.fwd_btn.connect("clicked", self._go_fwd)
+
+        self.up_btn = Gtk.Button(label="▲")
+        self.up_btn.get_style_context().add_class("cream-btn")
+        self.up_btn.connect("clicked", self._go_up)
+
+        self.path_entry = Gtk.Entry()
+        self.path_entry.set_hexpand(True)
+        self.path_entry.get_style_context().add_class("cream-entry")
+        self.path_entry.connect("activate", self._on_path_activate)
+
+        new_dir_btn = Gtk.Button(label="+ Папка")
+        new_dir_btn.get_style_context().add_class("cream-btn")
+        new_dir_btn.get_style_context().add_class("accent")
+        new_dir_btn.connect("clicked", lambda _b: self._on_new_folder())
+
+        zip_btn = Gtk.Button(label="🗜 В ZIP")
+        zip_btn.get_style_context().add_class("cream-btn")
+        zip_btn.connect("clicked", lambda _b: self._compress_selected())
+
+        self.mode_btn = Gtk.Button(label="Список")
+        self.mode_btn.get_style_context().add_class("cream-btn")
+        self.mode_btn.connect("clicked", self._toggle_view_mode)
+
+        for w in (self.back_btn, self.fwd_btn, self.up_btn, self.path_entry, new_dir_btn, zip_btn, self.mode_btn):
+            nav_bar.pack_start(w, False, w is self.path_entry, 0)
+        root.pack_start(nav_bar, False, False, 0)
+
+        body = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        root.pack_start(body, True, True, 0)
+
+        side_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        side_box.set_size_request(220, -1)
+        side_box.get_style_context().add_class("cream-sidebar")
+        side_lbl = Gtk.Label(label="Места", xalign=0)
+        side_lbl.get_style_context().add_class("cream-title")
+        side_box.pack_start(side_lbl, False, False, 6)
+
+        places = [
+            ("🏠 Домашняя", home),
+            ("🖥 Рабочий стол", os.path.join(home, "Desktop")),
+            ("📄 Документы", os.path.join(home, "Documents")),
+            ("⬇ Загрузки", os.path.join(home, "Downloads")),
+            ("🎵 Музыка", os.path.join(home, "Music")),
+            ("🎬 Видео", os.path.join(home, "Videos")),
+            ("🖼 Изображения", os.path.join(home, "Pictures")),
+            ("💾 Корень /", "/"),
+        ]
+        for title, p in places:
+            if p == "/" or os.path.isdir(p):
+                b = Gtk.Button(label=title)
+                b.get_style_context().add_class("cream-nav-item")
+                b.connect("clicked", lambda _b, target=p: self.open_dir(target))
+                side_box.pack_start(b, False, False, 0)
+        body.pack_start(side_box, False, False, 0)
+
+        self.content_scroll = Gtk.ScrolledWindow()
+        self.content_scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+        body.pack_start(self.content_scroll, True, True, 0)
+
+        self.store = Gtk.ListStore(str, str, str, str)
+        self.tree = Gtk.TreeView(model=self.store)
+        self.tree.set_headers_visible(True)
+        self.tree.connect("row-activated", lambda _tv, path, _col: self._activate_path(self._path_from_treepath(path)))
+        self.tree.connect("button-press-event", self._on_tree_button_press)
+
+        self.tree.append_column(Gtk.TreeViewColumn("", Gtk.CellRendererText(), text=0))
+        c_name = Gtk.TreeViewColumn("Имя", Gtk.CellRendererText(), text=1)
+        c_name.set_expand(True)
+        self.tree.append_column(c_name)
+        self.tree.append_column(Gtk.TreeViewColumn("Размер", Gtk.CellRendererText(), text=3))
+
+        self.flow = Gtk.FlowBox()
+        self.flow.set_selection_mode(Gtk.SelectionMode.SINGLE)
+        self.flow.set_homogeneous(True)
+        self.flow.set_min_children_per_line(3)
+        self.flow.set_max_children_per_line(6)
+        self.flow.set_row_spacing(14)
+        self.flow.set_column_spacing(14)
+        self.flow.set_margin_top(10)
+        self.flow.set_margin_bottom(10)
+        self.flow.set_margin_start(10)
+        self.flow.set_margin_end(10)
+        self.flow.connect("child-activated", lambda _fb, child: self._activate_path(getattr(child, "_fpath", None)))
+        self.flow.connect("button-press-event", self._on_flow_button_press)
+
+        self.content_scroll.add(self.flow)
+
+        self.status_lbl = Gtk.Label(label="", xalign=0)
+        self.status_lbl.get_style_context().add_class("cream-subtitle")
+        root.pack_start(self.status_lbl, False, False, 0)
+
+        self.connect("key-press-event", self._on_key_press)
+        self.open_dir(initial, record_history=False)
+
+    def _on_key_press(self, _w, ev):
+        ctrl = bool(ev.state & Gdk.ModifierType.CONTROL_MASK)
+        if ctrl and ev.keyval in (Gdk.KEY_c, Gdk.KEY_C):
+            self._copy_selected("copy")
+            return True
+        if ctrl and ev.keyval in (Gdk.KEY_x, Gdk.KEY_X):
+            self._copy_selected("cut")
+            return True
+        if ctrl and ev.keyval in (Gdk.KEY_v, Gdk.KEY_V):
+            self._paste_clipboard()
+            return True
+        if ctrl and ev.keyval in (Gdk.KEY_h, Gdk.KEY_H):
+            self.show_hidden = not self.show_hidden
+            self.open_dir(self.current_dir, record_history=False)
+            return True
+        if ev.keyval == Gdk.KEY_F2:
+            self._rename_selected()
+            return True
+        if ev.keyval == Gdk.KEY_Delete:
+            self._on_delete_selected()
+            return True
+        return False
+
+    def _on_tree_button_press(self, tv, ev):
+        if ev.type == Gdk.EventType.BUTTON_PRESS and ev.button == 3:
+            hit = tv.get_path_at_pos(int(ev.x), int(ev.y))
+            target = None
+            if hit:
+                tv.get_selection().select_path(hit[0])
+                target = self._path_from_treepath(hit[0])
+            self._show_context_menu(target, ev)
+            return True
+        return False
+
+    def _on_flow_button_press(self, fb, ev):
+        if ev.type == Gdk.EventType.BUTTON_PRESS and ev.button == 3:
+            child = fb.get_child_at_pos(int(ev.x), int(ev.y))
+            target = None
+            if child:
+                fb.select_child(child)
+                target = getattr(child, "_fpath", None)
+            self._show_context_menu(target, ev)
+            return True
+        return False
+
+    def _show_context_menu(self, target_path, event):
+        menu = Gtk.Menu()
+
+        def _add(label, cb, sensitive=True):
+            it = Gtk.MenuItem(label=label)
+            it.set_sensitive(sensitive)
+            it.connect("activate", lambda _m: cb())
+            menu.append(it)
+
+        if target_path and os.path.exists(target_path):
+            _add("Открыть", lambda: self._activate_path(target_path))
+            if os.path.isdir(target_path):
+                _add("Открыть в терминале", lambda: subprocess.Popen(["cream-terminal"], cwd=target_path))
+            menu.append(Gtk.SeparatorMenuItem())
+            _add("Копировать (Ctrl+C)", lambda: self._copy_selected("copy"))
+            _add("Вырезать (Ctrl+X)", lambda: self._copy_selected("cut"))
+            _add("Переименовать (F2)", self._rename_selected)
+            _add("Удалить (Del)", self._on_delete_selected)
+            menu.append(Gtk.SeparatorMenuItem())
+            _add("Сжать в ZIP...", lambda: self._compress_selected(target_path))
+            if target_path.lower().endswith((".zip", ".tar", ".tar.gz", ".tgz")):
+                _add("Распаковать сюда", lambda: subprocess.Popen(["cream-archiver", "--extract-here", target_path]))
+            menu.append(Gtk.SeparatorMenuItem())
+            _add("Свойства", lambda: self._show_properties(target_path))
+        else:
+            _add("Вставить (Ctrl+V)", self._paste_clipboard, sensitive=bool(self.clipboard_paths))
+            menu.append(Gtk.SeparatorMenuItem())
+            _add("Создать папку...", self._on_new_folder)
+            _add("Создать пустой файл...", self._on_new_file)
+            _add("Открыть терминал здесь", lambda: subprocess.Popen(["cream-terminal"], cwd=self.current_dir))
+            menu.append(Gtk.SeparatorMenuItem())
+            _add("Скрытые файлы (Ctrl+H)", lambda: (setattr(self, "show_hidden", not self.show_hidden), self.open_dir(self.current_dir, False)))
+
+        menu.show_all()
+        self._ctx_menu = menu
+        menu.popup(None, None, None, None, event.button, event.time)
+
+    def _copy_selected(self, op):
+        p = self._selected_path()
+        if p and os.path.exists(p):
+            self.clipboard_paths = [p]
+            self.clipboard_op = op
+            self.status_lbl.set_text(f"{'Скопировано' if op == 'copy' else 'Вырезано'}: {os.path.basename(p)}")
+
+    def _paste_clipboard(self):
+        if not self.clipboard_paths:
+            return
+        for src in self.clipboard_paths:
+            if not os.path.exists(src):
+                continue
+            dst = os.path.join(self.current_dir, os.path.basename(src))
+            if os.path.exists(dst):
+                base, ext = os.path.splitext(dst)
+                dst = f"{base}_copy{ext}"
+            try:
+                if self.clipboard_op == "cut":
+                    shutil.move(src, dst)
+                elif os.path.isdir(src):
+                    shutil.copytree(src, dst)
+                else:
+                    shutil.copy2(src, dst)
+            except Exception as exc:
+                self.status_lbl.set_text(f"Ошибка вставки: {exc}")
+        if self.clipboard_op == "cut":
+            self.clipboard_paths = []
+            self.clipboard_op = None
+        self.open_dir(self.current_dir, record_history=False)
+
+    def _rename_selected(self):
+        target = self._selected_path()
+        if not target or not os.path.exists(target):
+            return
+        dlg = Gtk.Dialog(title="Переименовать", transient_for=self, modal=True)
+        dlg.add_buttons("Отмена", Gtk.ResponseType.CANCEL, "ОК", Gtk.ResponseType.OK)
+        ent = Gtk.Entry()
+        ent.set_text(os.path.basename(target))
+        ent.set_margin_top(10); ent.set_margin_bottom(10); ent.set_margin_start(12); ent.set_margin_end(12)
+        dlg.get_content_area().add(ent)
+        dlg.show_all()
+        if dlg.run() == Gtk.ResponseType.OK:
+            new_name = ent.get_text().strip()
+            if new_name:
+                try:
+                    os.rename(target, os.path.join(os.path.dirname(target), new_name))
+                    self.open_dir(self.current_dir, record_history=False)
+                except Exception as exc:
+                    self.status_lbl.set_text(f"Ошибка: {exc}")
+        dlg.destroy()
+
+    def _compress_selected(self, explicit=None):
+        target = explicit or self._selected_path()
+        if target and os.path.exists(target):
+            subprocess.Popen(["cream-archiver", "--compress", target])
+            self.status_lbl.set_text(f"Архивация {os.path.basename(target)}...")
+
+    def _show_properties(self, target):
+        st = os.stat(target)
+        mtime = datetime.datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M:%S")
+        perms = stat.filemode(st.st_mode)
+        dlg = Gtk.MessageDialog(
+            transient_for=self,
+            flags=Gtk.DialogFlags.MODAL,
+            message_type=Gtk.MessageType.INFO,
+            buttons=Gtk.ButtonsType.OK,
+            text=os.path.basename(target),
+        )
+        dlg.format_secondary_text(
+            f"Путь: {target}\nРазмер: {_fmt_size(target)} ({st.st_size} байт)\nПрава: {perms}\nИзменён: {mtime}"
+        )
+        dlg.run()
+        dlg.destroy()
+
+    def _on_new_file(self):
+        dlg = Gtk.Dialog(title="Новый файл", transient_for=self, modal=True)
+        dlg.add_buttons("Отмена", Gtk.ResponseType.CANCEL, "Создать", Gtk.ResponseType.OK)
+        ent = Gtk.Entry()
+        ent.set_text("новый_файл.txt")
+        ent.set_margin_top(10); ent.set_margin_bottom(10); ent.set_margin_start(12); ent.set_margin_end(12)
+        dlg.get_content_area().add(ent)
+        dlg.show_all()
+        if dlg.run() == Gtk.ResponseType.OK:
+            name = ent.get_text().strip()
+            if name:
+                with open(os.path.join(self.current_dir, name), "a", encoding="utf-8"):
+                    pass
+                self.open_dir(self.current_dir, record_history=False)
+        dlg.destroy()
+
+    def _path_from_treepath(self, treepath):
+        it = self.store.get_iter(treepath)
+        return self.store.get_value(it, 2) if it else None
+
+    def _selected_path(self):
+        if self.view_mode == "list":
+            _m, it = self.tree.get_selection().get_selected()
+            return self.store.get_value(it, 2) if it else None
+        sel = self.flow.get_selected_children()
+        return getattr(sel[0], "_fpath", None) if sel else None
+
+    def open_dir(self, target_dir, record_history=True):
+        target_dir = os.path.abspath(target_dir)
+        if not os.path.isdir(target_dir):
+            return
+        try:
+            entries = sorted(
+                os.listdir(target_dir),
+                key=lambda n: (not os.path.isdir(os.path.join(target_dir, n)), n.lower()),
+            )
+        except Exception as exc:
+            self.status_lbl.set_text(f"Ошибка чтения: {exc}")
+            return
+
+        self.current_dir = target_dir
+        self.path_entry.set_text(target_dir)
+        if record_history:
+            self.history = self.history[: self.hist_idx + 1] + [target_dir]
+            self.hist_idx = len(self.history) - 1
+
+        self.back_btn.set_sensitive(self.hist_idx > 0)
+        self.fwd_btn.set_sensitive(self.hist_idx + 1 < len(self.history))
+        self.up_btn.set_sensitive(os.path.dirname(target_dir) != target_dir)
+
+        self.store.clear()
+        for ch in list(self.flow.get_children()):
+            self.flow.remove(ch)
+
+        for name in entries:
+            if not self.show_hidden and name.startswith("."):
+                continue
+            full = os.path.join(target_dir, name)
+            is_dir = os.path.isdir(full)
+            ico = "📁" if is_dir else ("🗜" if name.lower().endswith((".zip", ".tar", ".gz")) else "📄")
+            sz = _fmt_size(full)
+            self.store.append([ico, name, full, sz])
+
+            card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+            card.set_size_request(165, 135)
+            card.set_border_width(14)
+            card.get_style_context().add_class("cream-header-card")
+
+            icon_lbl = Gtk.Label()
+            icon_lbl.set_markup(f'<span size="28000">{ico}</span>')
+            card.pack_start(icon_lbl, False, False, 2)
+
+            name_lbl = Gtk.Label(label=name)
+            name_lbl.set_line_wrap(True)
+            name_lbl.set_max_width_chars(18)
+            name_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            card.pack_start(name_lbl, False, False, 0)
+
+            meta_lbl = Gtk.Label(label=sz)
+            meta_lbl.set_opacity(0.75)
+            card.pack_start(meta_lbl, False, False, 0)
+
+            child = Gtk.FlowBoxChild()
+            child.add(card)
+            child._fpath = full
+            self.flow.add(child)
+
+        if self.view_mode == "grid":
+            self.flow.show_all()
+        self.status_lbl.set_text(f"{target_dir} — элементов: {len(self.store)}")
+
+    def _activate_path(self, full_path):
+        if not full_path or not os.path.exists(full_path):
+            return
+        if os.path.isdir(full_path):
+            self.open_dir(full_path)
+        elif full_path.lower().endswith((".zip", ".tar", ".tar.gz", ".tgz")):
+            subprocess.Popen(["cream-archiver", full_path], start_new_session=True)
+        else:
+            subprocess.Popen(["xdg-open", full_path], start_new_session=True)
+
+    def _go_back(self, _b):
+        if self.hist_idx > 0:
+            self.hist_idx -= 1
+            self.open_dir(self.history[self.hist_idx], record_history=False)
+
+    def _go_fwd(self, _b):
+        if self.hist_idx + 1 < len(self.history):
+            self.hist_idx += 1
+            self.open_dir(self.history[self.hist_idx], record_history=False)
+
+    def _go_up(self, _b):
+        parent = os.path.dirname(self.current_dir)
+        if parent and parent != self.current_dir:
+            self.open_dir(parent)
+
+    def _on_path_activate(self, entry):
+        txt = os.path.expanduser(entry.get_text().strip())
+        if os.path.isdir(txt):
+            self.open_dir(txt)
+        elif os.path.exists(txt):
+            self._activate_path(txt)
+
+    def _toggle_view_mode(self, _b):
+        child = self.content_scroll.get_child()
+        if child is not None:
+            self.content_scroll.remove(child)
+        if self.view_mode == "grid":
+            self.view_mode = "list"
+            self.mode_btn.set_label("Крупная сетка")
+            self.content_scroll.add(self.tree)
+            self.tree.show_all()
+        else:
+            self.view_mode = "grid"
+            self.mode_btn.set_label("Список")
+            self.content_scroll.add(self.flow)
+            self.flow.show_all()
+
+    def _on_new_folder(self):
+        dlg = Gtk.Dialog(title="Новая папка", transient_for=self, modal=True)
+        dlg.add_buttons("Отмена", Gtk.ResponseType.CANCEL, "Создать", Gtk.ResponseType.OK)
+        ent = Gtk.Entry()
+        ent.set_text("Новая папка")
+        ent.set_margin_top(10); ent.set_margin_bottom(10); ent.set_margin_start(12); ent.set_margin_end(12)
+        dlg.get_content_area().add(ent)
+        dlg.show_all()
+        if dlg.run() == Gtk.ResponseType.OK:
+            name = ent.get_text().strip()
+            if name:
+                os.makedirs(os.path.join(self.current_dir, name), exist_ok=True)
+                self.open_dir(self.current_dir, record_history=False)
+        dlg.destroy()
+
+    def _on_delete_selected(self):
+        target = self._selected_path()
+        if not target or not os.path.lexists(target):
+            return
+        real_t = os.path.realpath(target)
+        home_d = os.path.realpath(os.path.expanduser("~"))
+        cur_d = os.path.realpath(getattr(self, "current_dir", "")) if getattr(self, "current_dir", None) else ""
+        if real_t in ("/", home_d, cur_d):
+            self.status_lbl.set_text("Удаление этого каталога запрещено")
+            return
+        is_dir = os.path.isdir(target) and not os.path.islink(target)
+        dlg = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.WARNING, buttons=Gtk.ButtonsType.OK_CANCEL, text=f"Удалить {'папку' if is_dir else 'файл'}?")
+        dlg.format_secondary_text(f"{target} — действие необратимо.")
+        resp = dlg.run()
+        dlg.destroy()
+        if resp != Gtk.ResponseType.OK:
+            return
+        try:
+            if is_dir:
+                shutil.rmtree(target)
+            else:
+                os.unlink(target)
+        except Exception as exc:
+            self.status_lbl.set_text(f"Ошибка удаления: {exc}")
+            return
+        self.open_dir(self.current_dir, record_history=False)
+
+
+if __name__ == "__main__":
+    arg_dir = os.path.abspath(sys.argv[1]) if (len(sys.argv) >= 2 and os.path.isdir(sys.argv[1])) else None
+    win = CreamFilesWindow(start_dir=arg_dir)
+    win.connect("destroy", Gtk.main_quit)
+    win.show_all()
+    Gtk.main()

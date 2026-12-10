@@ -1,0 +1,120 @@
+#!/usr/bin/env python3
+import datetime, json, os, sys, threading, urllib.parse, urllib.request
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk, GLib
+
+sys.path.insert(0, "/usr/lib/cream-suite")
+from cream_theme import apply_cream_style, safe_read_json, atomic_write_json
+
+CFG = os.path.expanduser("~/.config/tablet-bevel-shell/weather.json")
+WMO_RU = {
+    0: "☀ Ясно", 1: "🌤 Преимущественно ясно", 2: "⛅ Переменная облачность", 3: "☁ Пасмурно",
+    45: "🌫 Туман", 48: "🌫 Изморозь", 51: "🌦 Слабая морось", 53: "🌦 Морось", 55: "🌦 Сильная морось",
+    61: "🌧 Небольшой дождь", 63: "🌧 Дождь", 65: "🌧 Сильный дождь",
+    71: "🌨 Небольшой снег", 73: "🌨 Снег", 75: "❄ Сильный снегопад",
+    80: "🌦 Ливень", 81: "🌧 Сильный ливень", 95: "⛈ Гроза",
+}
+RU_SHORT_DAYS = ("Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс")
+
+class CreamWeatherWindow(Gtk.Window):
+    def __init__(self):
+        super().__init__(title="Cream Weather — Погода")
+        self.set_default_size(660, 490)
+        self.set_icon_name("weather-clear")
+        apply_cream_style(self)
+        self.destroyed = False
+        self.cfg = {"city": "Riga", "lat": 56.9496, "lon": 24.1052}
+        loaded = safe_read_json(CFG, None)
+        if isinstance(loaded, dict): self.cfg.update(loaded)
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10); root.set_border_width(14); self.add(root)
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8); hdr.get_style_context().add_class("cream-header-card")
+        self.city_entry = Gtk.Entry(); self.city_entry.set_text(self.cfg.get("city", "Riga"))
+        self.city_entry.get_style_context().add_class("cream-entry"); self.city_entry.connect("activate", lambda _e: self.search_and_refresh())
+        self.upd_b = Gtk.Button(label="Обновить погоду"); self.upd_b.get_style_context().add_class("cream-btn"); self.upd_b.get_style_context().add_class("accent")
+        self.upd_b.connect("clicked", lambda _b: self.search_and_refresh())
+        hdr.pack_start(self.city_entry, True, True, 0); hdr.pack_end(self.upd_b, False, False, 0); root.pack_start(hdr, False, False, 0)
+
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8); card.get_style_context().add_class("cream-card")
+        self.temp_lbl = Gtk.Label(label="Загрузка данных...", xalign=0); self.temp_lbl.get_style_context().add_class("cream-med-digits")
+        self.desc_lbl = Gtk.Label(label="", xalign=0); self.desc_lbl.get_style_context().add_class("cream-subtitle")
+        card.pack_start(self.temp_lbl, False, False, 0); card.pack_start(self.desc_lbl, False, False, 0)
+        self.forecast_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6); card.pack_start(self.forecast_box, True, True, 8)
+        root.pack_start(card, True, True, 0)
+
+        self.connect("destroy", lambda _w: setattr(self, "destroyed", True))
+        self.fetch_weather_async()
+
+    def _fetch_json(self, url):
+        req = urllib.request.Request(url, headers={"User-Agent": "CreamSuite/1.1"})
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    def search_and_refresh(self):
+        name = self.city_entry.get_text().strip()
+        if not name: return
+        self.upd_b.set_sensitive(False); self.temp_lbl.set_text(f"Поиск «{name}»...")
+        def _worker():
+            try:
+                q = urllib.parse.quote(name)
+                geo = self._fetch_json(f"https://geocoding-api.open-meteo.com/v1/search?name={q}&count=1&language=ru")
+                res = geo.get("results") or []
+                if not res:
+                    GLib.idle_add(self._on_error, f"Город «{name}» не найден"); return
+                self.cfg["city"] = res[0].get("name", name)
+                self.cfg["lat"] = res[0]["latitude"]; self.cfg["lon"] = res[0]["longitude"]
+                atomic_write_json(CFG, self.cfg)
+                self._load_forecast_sync()
+            except Exception as exc:
+                GLib.idle_add(self._on_error, f"Ошибка сети: {exc}")
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def fetch_weather_async(self):
+        self.upd_b.set_sensitive(False)
+        threading.Thread(target=self._load_forecast_sync, daemon=True).start()
+
+    def _load_forecast_sync(self):
+        lat, lon, city = self.cfg.get("lat", 56.9496), self.cfg.get("lon", 24.1052), self.cfg.get("city", "Город")
+        try:
+            url = (
+                f"https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}"
+                f"&current=temperature_2m,apparent_temperature,relative_humidity_2m,wind_speed_10m,surface_pressure,weather_code"
+                f"&daily=weather_code,temperature_2m_max,temperature_2m_min&timezone=auto"
+            )
+            data = self._fetch_json(url)
+            GLib.idle_add(self._render_weather, city, data)
+        except Exception as exc:
+            GLib.idle_add(self._on_error, f"{city}: {exc}")
+
+    def _on_error(self, msg):
+        if self.destroyed: return False
+        self.upd_b.set_sensitive(True); self.temp_lbl.set_text("Не удалось обновить погоду"); self.desc_lbl.set_text(msg)
+        return False
+
+    def _render_weather(self, city, data):
+        if self.destroyed: return False
+        self.upd_b.set_sensitive(True)
+        for ch in self.forecast_box.get_children(): self.forecast_box.remove(ch)
+        cur = data.get("current", {})
+        code = int(cur.get("weather_code", 0))
+        self.temp_lbl.set_text(f"{city}: {cur.get('temperature_2m', '?')}°C  {WMO_RU.get(code, 'Погода')}")
+        self.desc_lbl.set_text(f"Ощущается: {cur.get('apparent_temperature', '?')}°C  •  Влажность: {cur.get('relative_humidity_2m', '?')}%  •  Ветер: {cur.get('wind_speed_10m', '?')} км/ч  •  Давление: {cur.get('surface_pressure', '?')} гПа")
+
+        daily = data.get("daily", {})
+        days, t_max, t_min, w_codes = daily.get("time", []), daily.get("temperature_2m_max", []), daily.get("temperature_2m_min", []), daily.get("weather_code", [])
+        for i in range(min(len(days), 7)):
+            try:
+                dt = datetime.date.fromisoformat(days[i])
+                day_str = f"{dt.strftime('%d.%m')} ({RU_SHORT_DAYS[dt.weekday()]})"
+            except Exception:
+                day_str = days[i]
+            wc = WMO_RU.get(int(w_codes[i] if i < len(w_codes) else 0), "")
+            row = Gtk.Label(label=f"{day_str}   {wc}   от {t_min[i]}° до {t_max[i]}°", xalign=0)
+            row.get_style_context().add_class("cream-subtitle")
+            self.forecast_box.pack_start(row, False, False, 0)
+        self.forecast_box.show_all()
+        return False
+
+if __name__ == "__main__":
+    win = CreamWeatherWindow(); win.connect("destroy", Gtk.main_quit); win.show_all(); Gtk.main()

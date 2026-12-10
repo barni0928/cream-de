@@ -1,0 +1,301 @@
+#!/usr/bin/env python3
+import os
+import subprocess
+import sys
+import gi
+
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk
+
+sys.path.insert(0, "/usr/lib/cream-suite")
+from cream_theme import apply_cream_style, safe_read_json, atomic_write_json
+from cream_widget_catalog import WIDGET_TYPES
+
+CFG = os.path.expanduser("~/.config/tablet-bevel-shell/layout.json")
+MAX_GRID_ROWS = 5
+
+class CreamWidgetsWindow(Gtk.Window):
+def init(self):
+super().init(title="Cream Widgets — Виджеты, сетка и обои")
+self.set_default_size(780, 650)
+self.set_icon_name("preferences-desktop")
+apply_cream_style(self)
+
+    data = safe_read_json(CFG, {})
+    if not isinstance(data, dict):
+        data = {}
+    pages = data.get("pages")
+    if not isinstance(pages, list) or not pages:
+        pages = [{"title": "Главный экран", "show_hero": True, "apps": [], "widgets": []}]
+    self.pages = pages
+    self.grid_cols = str(data.get("grid_columns", 8))
+    self.wallpaper = data.get("wallpaper", "")
+
+    root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+    root.set_border_width(14)
+    self.add(root)
+
+    hdr = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+    hdr.get_style_context().add_class("cream-header-card")
+    t = Gtk.Label(label="🧩 Виджеты и оформление рабочего стола", xalign=0)
+    t.get_style_context().add_class("cream-title")
+    s = Gtk.Label(
+        label="Настраивайте размер карточек, плотность сетки и автовыравнивание без наложений",
+        xalign=0,
+    )
+    s.get_style_context().add_class("cream-subtitle")
+    hdr.pack_start(t, False, False, 0)
+    hdr.pack_start(s, False, False, 0)
+    root.pack_start(hdr, False, False, 0)
+
+    grid_card = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+    grid_card.get_style_context().add_class("cream-card")
+    grid_card.pack_start(Gtk.Label(label="Сетка:"), False, False, 0)
+    self.cols_combo = Gtk.ComboBoxText()
+    for c in ("5", "6", "8", "10"):
+        self.cols_combo.append(c, f"{c} колонок")
+    self.cols_combo.set_active_id(self.grid_cols if self.grid_cols in ("5", "6", "8", "10") else "8")
+    self.cols_combo.connect("changed", self._on_cols_changed)
+    grid_card.pack_start(self.cols_combo, False, False, 0)
+
+    grid_card.pack_start(Gtk.Label(label="Экран:"), False, False, 0)
+    self.page_combo = Gtk.ComboBoxText()
+    for idx, p in enumerate(self.pages):
+        self.page_combo.append(str(idx), p.get("title", f"Экран {idx + 1}"))
+    self.page_combo.set_active(0)
+    self.page_combo.connect("changed", lambda _c: self.refresh_active_widgets())
+    grid_card.pack_start(self.page_combo, False, False, 0)
+
+    wp_btn = Gtk.Button(label="🖼 Выбрать обои...")
+    wp_btn.get_style_context().add_class("cream-btn")
+    wp_btn.connect("clicked", self.on_pick_wallpaper)
+    grid_card.pack_end(wp_btn, False, False, 0)
+    root.pack_start(grid_card, False, False, 0)
+
+    sc_main = Gtk.ScrolledWindow()
+    sc_main.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+    scroll_inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+    sc_main.add(scroll_inner)
+    root.pack_start(sc_main, True, True, 0)
+
+    cat_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+    cat_card.get_style_context().add_class("cream-card")
+    clbl = Gtk.Label(label="Каталог виджетов", xalign=0)
+    clbl.get_style_context().add_class("cream-title")
+    cat_card.pack_start(clbl, False, False, 0)
+
+    for wt in WIDGET_TYPES:
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        info_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        l1 = Gtk.Label(label=wt["title"], xalign=0)
+        l1.get_style_context().add_class("cream-title")
+        l2 = Gtk.Label(label=wt["desc"], xalign=0)
+        l2.get_style_context().add_class("cream-subtitle")
+        info_box.pack_start(l1, False, False, 0)
+        info_box.pack_start(l2, False, False, 0)
+
+        size_combo = Gtk.ComboBoxText()
+        def_c = max(1, int(wt.get("col_span", 2)))
+        def_r = max(1, int(wt.get("row_span", 1)))
+        presets = [
+            (f"{def_c}x{def_r}", f"Стандарт ({def_c}×{def_r})"),
+            ("2x1", "Компактный (2×1)"),
+            ("3x2", "Средний (3×2)"),
+            ("4x2", "Широкий (4×2)"),
+        ]
+        seen_p = set()
+        for pid, plbl in presets:
+            if pid not in seen_p:
+                seen_p.add(pid)
+                size_combo.append(pid, plbl)
+        size_combo.set_active_id(f"{def_c}x{def_r}")
+
+        add_b = Gtk.Button(label="+ На экран")
+        add_b.get_style_context().add_class("cream-btn")
+        add_b.get_style_context().add_class("accent")
+        add_b.connect("clicked", self.on_add_widget, wt, size_combo)
+
+        row.pack_start(info_box, True, True, 0)
+        row.pack_end(add_b, False, False, 0)
+        row.pack_end(size_combo, False, False, 0)
+        cat_card.pack_start(row, False, False, 0)
+    scroll_inner.pack_start(cat_card, False, False, 0)
+
+    cur_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+    cur_card.get_style_context().add_class("cream-card")
+    ulbl = Gtk.Label(label="Установленные виджеты на экране", xalign=0)
+    ulbl.get_style_context().add_class("cream-title")
+    cur_card.pack_start(ulbl, False, False, 0)
+    self.installed_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+    cur_card.pack_start(self.installed_box, True, True, 0)
+    scroll_inner.pack_start(cur_card, True, True, 0)
+    self.refresh_active_widgets()
+
+    bot = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    self.status_lbl = Gtk.Label(label="", xalign=0)
+    self.status_lbl.get_style_context().add_class("cream-subtitle")
+    save_b = Gtk.Button(label="Применить изменения")
+    save_b.get_style_context().add_class("cream-btn")
+    save_b.get_style_context().add_class("accent")
+    save_b.connect("clicked", lambda _b: self.save_and_reload())
+    bot.pack_start(self.status_lbl, True, True, 0)
+    bot.pack_end(save_b, False, False, 0)
+    root.pack_end(bot, False, False, 0)
+
+def _cur_page_dict(self):
+    idx = int(self.page_combo.get_active_id() or 0)
+    return self.pages[idx] if (0 <= idx < len(self.pages)) else self.pages[0]
+
+def _reflow_page_widgets(self, page: dict, cols: int):
+    wlist = page.setdefault("widgets", [])
+    occupied = set()
+    for w in wlist:
+        sc = max(1, min(cols, int(w.get("col_span", 2))))
+        sr = max(1, min(MAX_GRID_ROWS, int(w.get("row_span", 1))))
+        w["col_span"] = sc
+        w["row_span"] = sr
+
+        c = max(0, min(cols - sc, int(w.get("col", 0))))
+        r = max(0, min(MAX_GRID_ROWS - sr, int(w.get("row", 0))))
+
+        def _fits(tc, tr):
+            return all(
+                (cc, rr) not in occupied
+                for rr in range(tr, tr + sr)
+                for cc in range(tc, tc + sc)
+            )
+
+        if not _fits(c, r):
+            found = next(
+                (
+                    (tc, tr)
+                    for tr in range(MAX_GRID_ROWS - sr + 1)
+                    for tc in range(cols - sc + 1)
+                    if _fits(tc, tr)
+                ),
+                (0, 0),
+            )
+            c, r = found
+
+        w["col"], w["row"] = c, r
+        for rr in range(r, r + sr):
+            for cc in range(c, c + sc):
+                occupied.add((cc, rr))
+
+def _on_cols_changed(self, _combo):
+    cols = int(self.cols_combo.get_active_id() or 8)
+    for p in self.pages:
+        self._reflow_page_widgets(p, cols)
+    self.refresh_active_widgets()
+    self.save_and_reload()
+
+def refresh_active_widgets(self):
+    for ch in self.installed_box.get_children():
+        self.installed_box.remove(ch)
+    wlist = self._cur_page_dict().setdefault("widgets", [])
+    if not wlist:
+        empty = Gtk.Label(label="На этом экране пока нет виджетов", xalign=0)
+        empty.get_style_context().add_class("cream-subtitle")
+        self.installed_box.add(empty)
+    else:
+        for i, w in enumerate(wlist):
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            sc = w.get("col_span", 2)
+            sr = w.get("row_span", 1)
+            lbl = Gtk.Label(
+                label=f"• {w.get('title', w.get('id'))} [{sc}×{sr}] — поз. ({w.get('col', 0)}, {w.get('row', 0)})",
+                xalign=0,
+            )
+            b_grow = Gtk.Button(label="↔ Шире")
+            b_grow.get_style_context().add_class("cream-btn")
+            b_grow.connect("clicked", self._resize_widget, i, 1, 0)
+
+            b_tall = Gtk.Button(label="↕ Выше")
+            b_tall.get_style_context().add_class("cream-btn")
+            b_tall.connect("clicked", self._resize_widget, i, 0, 1)
+
+            rm = Gtk.Button(label="Убрать")
+            rm.get_style_context().add_class("cream-btn")
+            rm.get_style_context().add_class("danger")
+            rm.connect("clicked", self.on_remove_widget, i)
+
+            row.pack_start(lbl, True, True, 0)
+            row.pack_end(rm, False, False, 0)
+            row.pack_end(b_tall, False, False, 0)
+            row.pack_end(b_grow, False, False, 0)
+            self.installed_box.pack_start(row, False, False, 0)
+    self.installed_box.show_all()
+
+def _resize_widget(self, _b, idx: int, dc: int, dr: int):
+    page = self._cur_page_dict()
+    wlist = page.setdefault("widgets", [])
+    cols = int(self.cols_combo.get_active_id() or 8)
+    if 0 <= idx < len(wlist):
+        w = wlist[idx]
+        nc = int(w.get("col_span", 2)) + dc
+        nr = int(w.get("row_span", 1)) + dr
+        w["col_span"] = 1 if nc > min(6, cols) else nc
+        w["row_span"] = 1 if nr > 3 else nr
+        self._reflow_page_widgets(page, cols)
+        self.refresh_active_widgets()
+        self.save_and_reload()
+
+def on_add_widget(self, _b, wt: dict, size_combo: Gtk.ComboBoxText):
+    page = self._cur_page_dict()
+    wlist = page.setdefault("widgets", [])
+    cols = int(self.cols_combo.get_active_id() or 8)
+    sz_id = size_combo.get_active_id() or f"{wt['col_span']}x{wt['row_span']}"
+    parts = sz_id.split("x")
+    sc = min(cols, max(1, int(parts[0])))
+    sr = min(MAX_GRID_ROWS, max(1, int(parts[1])))
+
+    wlist.append(
+        {
+            "id": wt["id"],
+            "title": wt["title"],
+            "col": 0,
+            "row": 0,
+            "col_span": sc,
+            "row_span": sr,
+        }
+    )
+    self._reflow_page_widgets(page, cols)
+    self.refresh_active_widgets()
+    self.save_and_reload()
+
+def on_remove_widget(self, _b, idx: int):
+    wlist = self._cur_page_dict().setdefault("widgets", [])
+    if 0 <= idx < len(wlist):
+        wlist.pop(idx)
+        self.refresh_active_widgets()
+        self.save_and_reload()
+
+def on_pick_wallpaper(self, _b):
+    dlg = Gtk.FileChooserDialog(title="Выбрать обои", transient_for=self, action=Gtk.FileChooserAction.OPEN)
+    dlg.add_buttons("Отмена", Gtk.ResponseType.CANCEL, "Открыть", Gtk.ResponseType.OK)
+    if dlg.run() == Gtk.ResponseType.OK:
+        self.wallpaper = dlg.get_filename()
+        dlg.destroy()
+        self.save_and_reload()
+    else:
+        dlg.destroy()
+
+def save_and_reload(self):
+    latest = safe_read_json(CFG, {})
+    if not isinstance(latest, dict):
+        latest = {}
+    cols = int(self.cols_combo.get_active_id() or 8)
+    for p in self.pages:
+        self._reflow_page_widgets(p, cols)
+    latest["grid_columns"] = cols
+    latest["pages"] = self.pages
+    if self.wallpaper:
+        latest["wallpaper"] = self.wallpaper
+    atomic_write_json(CFG, latest)
+    subprocess.run(["pkill", "-SIGUSR1", "-f", "/usr/lib/tablet-bevel-shell/shell.py"], check=False)
+    self.status_lbl.set_text("Изменения применены!")
+if name == "main":
+win = CreamWidgetsWindow()
+win.connect("destroy", Gtk.main_quit)
+win.show_all()
+Gtk.main()

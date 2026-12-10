@@ -1,0 +1,516 @@
+import datetime
+import json
+import os
+import shutil
+import socket
+import subprocess
+import threading
+import time
+import urllib.request
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gtk, Gdk, GLib, Pango
+
+WIDGET_CATALOG = [
+    {"id": "clock_digital", "name": "Цифровые часы и дата", "desc": "Крупное время, секунды и дата", "default_w": 2, "default_h": 1},
+    {"id": "sys_monitor", "name": "Монитор CPU и RAM", "desc": "Загрузка процессора и оперативной памяти", "default_w": 2, "default_h": 1},
+    {"id": "disk_space", "name": "Дисковое пространство", "desc": "Свободное место на корневом разделе /", "default_w": 2, "default_h": 1},
+    {"id": "network_info", "name": "Сеть и IP-адрес", "desc": "Локальный IP, интерфейс и статус сети", "default_w": 2, "default_h": 1},
+    {"id": "battery_power", "name": "Батарея и питание", "desc": "Уровень заряда и режим питания", "default_w": 2, "default_h": 1},
+    {"id": "weather_card", "name": "Погода (wttr.in)", "desc": "Актуальная температура и прогноз", "default_w": 3, "default_h": 1},
+    {"id": "quick_notes", "name": "Быстрая заметка", "desc": "Блокнот прямо на рабочем столе", "default_w": 3, "default_h": 2},
+    {"id": "todo_list", "name": "Список задач (To-Do)", "desc": "Интерактивный чек-лист дел", "default_w": 3, "default_h": 2},
+    {"id": "quick_search", "name": "Поиск приложений", "desc": "Поисковая строка для запуска программ", "default_w": 3, "default_h": 1},
+    {"id": "media_player", "name": "Медиаплеер (MPRIS)", "desc": "Управление треком, пауза, вперёд/назад", "default_w": 3, "default_h": 1},
+    {"id": "volume_slider", "name": "Регулятор громкости", "desc": "Ползунок звука и кнопка Mute", "default_w": 2, "default_h": 1},
+    {"id": "calendar_mini", "name": "Мини-календарь", "desc": "Текущий месяц и подсветка сегодняшнего дня", "default_w": 3, "default_h": 2},
+    {"id": "uptime_kernel", "name": "Аптайм и ядро Linux", "desc": "Время работы без перезагрузки и версия ОС", "default_w": 2, "default_h": 1},
+    {"id": "pomodoro_timer", "name": "Таймер Помодоро", "desc": "25-минутный таймер фокусировки", "default_w": 2, "default_h": 1},
+    {"id": "calculator_mini", "name": "Мини-калькулятор", "desc": "Быстрые вычисления прямо в виджете", "default_w": 3, "default_h": 2},
+    {"id": "cream_apps_hub", "name": "Центр Cream Suite", "desc": "Быстрый запуск утилит экосистемы", "default_w": 3, "default_h": 1},
+    {"id": "clipboard_preview", "name": "Буфер обмена", "desc": "Просмотр и очистка текста в буфере", "default_w": 2, "default_h": 1},
+    {"id": "world_clock", "name": "Мировое время", "desc": "Время в UTC, Токио, Лондоне и Нью-Йорке", "default_w": 3, "default_h": 1},
+    {"id": "quotes_daily", "name": "Цитата дня", "desc": "Вдохновляющая мысль на каждый день", "default_w": 3, "default_h": 1},
+    {"id": "power_actions", "name": "Панель питания и сна", "desc": "Скриншот, блокировка, перезагрузка", "default_w": 2, "default_h": 1},
+]
+
+CFG_DIR = os.path.expanduser("~/.config/tablet-bevel-shell")
+STATE_FILE = os.path.join(CFG_DIR, "widgets_state.json")
+QUICK_NOTE_FILE = os.path.join(CFG_DIR, "quick-note.txt")
+
+
+def _load_wstate() -> dict:
+    try:
+        with open(STATE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_wstate(data: dict):
+    try:
+        os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
+        tmp = f"{STATE_FILE}.tmp.{os.getpid()}"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, STATE_FILE)
+    except Exception:
+        pass
+
+
+def _header(title: str) -> Gtk.Label:
+    lbl = Gtk.Label(label=title, xalign=0)
+    lbl.get_style_context().add_class("title-bold")
+    return lbl
+
+
+def _launch_cmd_bg(cmd_list):
+    try:
+        subprocess.Popen(cmd_list, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    except Exception:
+        pass
+
+
+def _attach_action_btn(box: Gtk.Box, label_txt: str, cmd_list: list):
+    btn = Gtk.Button(label=label_txt)
+    btn.set_can_focus(False)
+    btn.get_style_context().add_class("bevel-pill")
+    btn.connect("clicked", lambda _b, c=cmd_list: _launch_cmd_bg(c))
+    box.pack_end(btn, False, False, 0)
+
+
+def build_widget_box(wcfg: dict, on_search_cb=None) -> Gtk.Box:
+    wid = wcfg.get("id", "clock_digital")
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+
+    if wid == "clock_digital":
+        t_lbl = Gtk.Label(xalign=0)
+        t_lbl.get_style_context().add_class("title-xl")
+        d_lbl = Gtk.Label(xalign=0)
+        d_lbl.get_style_context().add_class("sub-mute")
+        box.pack_start(t_lbl, False, False, 0)
+        box.pack_start(d_lbl, False, False, 0)
+
+        def _upd():
+            if not t_lbl.get_parent():
+                return False
+            now = datetime.datetime.now()
+            t_lbl.set_text(now.strftime("%H:%M:%S"))
+            d_lbl.set_text(now.strftime("%d.%m.%Y • Неделя %W"))
+            return True
+
+        _upd()
+        GLib.timeout_add_seconds(1, _upd)
+
+    elif wid == "sys_monitor":
+        box.pack_start(_header("Система"), False, False, 0)
+        cpu_bar = Gtk.ProgressBar()
+        cpu_bar.set_show_text(True)
+        ram_bar = Gtk.ProgressBar()
+        ram_bar.set_show_text(True)
+        box.pack_start(cpu_bar, False, False, 0)
+        box.pack_start(ram_bar, False, False, 0)
+
+        def _upd_sys():
+            if not cpu_bar.get_parent():
+                return False
+            try:
+                load = os.getloadavg()[0]
+                cores = os.cpu_count() or 1
+                frac = min(1.0, load / cores)
+                cpu_bar.set_fraction(frac)
+                cpu_bar.set_text(f"CPU: {load:.2f} ({int(frac * 100)}%)")
+            except Exception:
+                pass
+            try:
+                mem = {}
+                with open("/proc/meminfo", "r", encoding="utf-8") as f:
+                    for ln in f:
+                        p = ln.split()
+                        if len(p) >= 2:
+                            mem[p[0].rstrip(":")] = int(p[1])
+                tot = max(1, mem.get("MemTotal", 1))
+                used = tot - mem.get("MemAvailable", 0)
+                ram_bar.set_fraction(min(1.0, used / tot))
+                ram_bar.set_text(f"RAM: {used / 1048576:.1f} / {tot / 1048576:.1f} ГБ")
+            except Exception:
+                pass
+            return True
+
+        _upd_sys()
+        GLib.timeout_add_seconds(3, _upd_sys)
+        _attach_action_btn(box, "Открыть терминал", ["cream-terminal"])
+
+    elif wid == "disk_space":
+        box.pack_start(_header("Накопитель /"), False, False, 0)
+        bar = Gtk.ProgressBar()
+        bar.set_show_text(True)
+        sub = Gtk.Label(xalign=0)
+        sub.get_style_context().add_class("meta-label")
+        box.pack_start(bar, False, False, 2)
+        box.pack_start(sub, False, False, 0)
+        try:
+            st = shutil.disk_usage("/")
+            frac = st.used / max(1, st.total)
+            bar.set_fraction(frac)
+            bar.set_text(f"Занято {int(frac * 100)}%")
+            sub.set_text(f"Свободно {st.free / (1024**3):.1f} ГБ из {st.total / (1024**3):.1f} ГБ")
+        except Exception:
+            bar.set_text("Нет данных")
+        _attach_action_btn(box, "Открыть файлы", ["cream-files" if shutil.which("cream-files") else "xdg-open", os.path.expanduser("~")])
+
+    elif wid == "network_info":
+        box.pack_start(_header("Сеть"), False, False, 0)
+        ip_lbl = Gtk.Label(xalign=0)
+        ip_lbl.get_style_context().add_class("title-md")
+        host_lbl = Gtk.Label(label=f"Узел: {socket.gethostname()}", xalign=0)
+        host_lbl.get_style_context().add_class("meta-label")
+        box.pack_start(ip_lbl, False, False, 0)
+        box.pack_start(host_lbl, False, False, 0)
+        _attach_action_btn(box, "Настройки сети", ["cream-settings"] if shutil.which("cream-settings") else ["cream-terminal"])
+        try:
+            out = subprocess.check_output(["hostname", "-I"], text=True, stderr=subprocess.DEVNULL).strip()
+            ip_lbl.set_text(f"IP: {out.split()[0] if out else 'Офлайн'}")
+        except Exception:
+            ip_lbl.set_text("IP: не определён")
+
+    elif wid == "battery_power":
+        box.pack_start(_header("Питание"), False, False, 0)
+        pbar = Gtk.ProgressBar()
+        pbar.set_show_text(True)
+        box.pack_start(pbar, False, False, 2)
+        bat_dir = "/sys/class/power_supply"
+        found = False
+        if os.path.isdir(bat_dir):
+            for name in sorted(os.listdir(bat_dir)):
+                cap_p = os.path.join(bat_dir, name, "capacity")
+                st_p = os.path.join(bat_dir, name, "status")
+                if os.path.isfile(cap_p):
+                    try:
+                        with open(cap_p, "r", encoding="utf-8", errors="ignore") as f_cap:
+                            cap = int(f_cap.read().strip())
+                        st = ""
+                        if os.path.isfile(st_p):
+                            with open(st_p, "r", encoding="utf-8", errors="ignore") as f_st:
+                                st = f_st.read().strip()
+                        pbar.set_fraction(max(0.0, min(1.0, cap / 100.0)))
+                        pbar.set_text(f"{name}: {cap}% ({st})")
+                        found = True
+                        break
+                    except Exception:
+                        pass
+        if not found:
+            pbar.set_fraction(1.0)
+            pbar.set_text("Сеть AC (100%)")
+        _attach_action_btn(box, "Параметры", ["cream-settings"] if shutil.which("cream-settings") else ["cream-terminal"])
+
+    elif wid == "weather_card":
+        box.pack_start(_header("Погода"), False, False, 0)
+        w_lbl = Gtk.Label(label="Загрузка прогноза...", xalign=0)
+        w_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        w_lbl.get_style_context().add_class("title-md")
+        box.pack_start(w_lbl, False, False, 0)
+
+        def _fetch_weather():
+            try:
+                req = urllib.request.Request("https://wttr.in/?format=%l:+%c+%t+(%w)", headers={"User-Agent": "curl/8.0"})
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    txt = resp.read().decode("utf-8", errors="ignore").strip()
+                if txt and "<" not in txt:
+                    GLib.idle_add(w_lbl.set_text, txt)
+                else:
+                    GLib.idle_add(w_lbl.set_text, "Нет связи с wttr.in")
+            except Exception:
+                GLib.idle_add(w_lbl.set_text, "Офлайн режим")
+
+        threading.Thread(target=_fetch_weather, daemon=True).start()
+        _attach_action_btn(box, "Открыть Cream Weather", ["cream-weather"] if shutil.which("cream-weather") else ["xdg-open", "https://wttr.in"])
+
+    elif wid == "quick_notes":
+        box.pack_start(_header("Заметка"), False, False, 0)
+        tv = Gtk.TextView()
+        tv.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        init_txt = ""
+        if os.path.isfile(QUICK_NOTE_FILE):
+            try:
+                with open(QUICK_NOTE_FILE, "r", encoding="utf-8") as f_n:
+                    init_txt = f_n.read()
+            except Exception:
+                pass
+        else:
+            init_txt = _load_wstate().get("quick_note", "")
+        tv.get_buffer().set_text(init_txt)
+        sc = Gtk.ScrolledWindow()
+        sc.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        sc.add(tv)
+        box.pack_start(sc, True, True, 0)
+        _attach_action_btn(box, "Открыть в Cream Notes", ["cream-notes"])
+
+        def _on_note_changed(buf):
+            txt = buf.get_text(buf.get_start_iter(), buf.get_end_iter(), True)
+            try:
+                os.makedirs(CFG_DIR, exist_ok=True)
+                with open(QUICK_NOTE_FILE, "w", encoding="utf-8") as f_out:
+                    f_out.write(txt)
+            except Exception:
+                pass
+            cur = _load_wstate()
+            cur["quick_note"] = txt
+            _save_wstate(cur)
+
+        tv.get_buffer().connect("changed", _on_note_changed)
+
+    elif wid == "todo_list":
+        box.pack_start(_header("Задачи"), False, False, 0)
+        list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        state_key = f"todos_{wcfg.get('col', 0)}_{wcfg.get('row', 0)}"
+
+        def _get_tasks():
+            st = _load_wstate()
+            raw = st.get(state_key) if state_key in st else st.get("todos")
+            if not isinstance(raw, list):
+                raw = [
+                    {"text": "Проверить почту", "done": False},
+                    {"text": "Собрать пакет Cream Suite", "done": False},
+                ]
+            norm = []
+            for item in raw:
+                if isinstance(item, dict):
+                    norm.append({"text": str(item.get("text", "")), "done": bool(item.get("done", False))})
+                else:
+                    norm.append({"text": str(item), "done": False})
+            st[state_key] = norm
+            return st
+
+        def _render_todos():
+            for ch in list_box.get_children():
+                list_box.remove(ch)
+            st = _get_tasks()
+            tasks = st[state_key]
+            for idx, item in enumerate(tasks[:5]):
+                row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+                cb = Gtk.CheckButton(label=item["text"])
+                cb.set_active(item["done"])
+
+                def _tog(btn, i=idx):
+                    cur = _get_tasks()
+                    if 0 <= i < len(cur[state_key]):
+                        cur[state_key][i]["done"] = btn.get_active()
+                        _save_wstate(cur)
+
+                cb.connect("toggled", _tog)
+                row.pack_start(cb, True, True, 0)
+                del_b = Gtk.Button(label="×")
+                del_b.get_style_context().add_class("status-chip")
+
+                def _del(_b, i=idx):
+                    cur = _get_tasks()
+                    if 0 <= i < len(cur[state_key]):
+                        cur[state_key].pop(i)
+                        _save_wstate(cur)
+                    _render_todos()
+
+                del_b.connect("clicked", _del)
+                row.pack_end(del_b, False, False, 0)
+                list_box.pack_start(row, False, False, 0)
+            list_box.show_all()
+
+        _render_todos()
+        box.pack_start(list_box, True, True, 0)
+        add_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        ent = Gtk.Entry()
+        ent.set_placeholder_text("Новая задача...")
+        btn = Gtk.Button(label="+")
+        btn.get_style_context().add_class("status-chip")
+
+        def _add(_w):
+            val = ent.get_text().strip()
+            if val:
+                cur = _get_tasks()
+                cur[state_key].append({"text": val, "done": False})
+                _save_wstate(cur)
+                ent.set_text("")
+                _render_todos()
+
+        btn.connect("clicked", _add)
+        ent.connect("activate", _add)
+        add_row.pack_start(ent, True, True, 0)
+        add_row.pack_end(btn, False, False, 0)
+        box.pack_end(add_row, False, False, 0)
+
+    elif wid == "quick_search":
+        box.pack_start(_header("Быстрый запуск"), False, False, 0)
+        se = Gtk.SearchEntry()
+        se.set_placeholder_text("Введите имя программы и Enter...")
+
+        def _on_search(e):
+            q = e.get_text().strip()
+            if not q:
+                return
+            if callable(on_search_cb):
+                on_search_cb(q)
+            elif shutil.which(q.split()[0]):
+                _launch_cmd_bg(q.split())
+
+        se.connect("activate", _on_search)
+        box.pack_start(se, False, False, 2)
+
+    elif wid == "media_player":
+        box.pack_start(_header("Медиа"), False, False, 0)
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        for lbl, cmd in [("⏮", "previous"), ("⏯", "play-pause"), ("⏭", "next")]:
+            b = Gtk.Button(label=lbl)
+            b.get_style_context().add_class("bevel-pill")
+            b.connect("clicked", lambda _b, c=cmd: shutil.which("playerctl") and _launch_cmd_bg(["playerctl", c]))
+            row.pack_start(b, True, True, 0)
+        box.pack_start(row, False, False, 2)
+
+    elif wid == "volume_slider":
+        box.pack_start(_header("Громкость"), False, False, 0)
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        sc = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 5)
+        sc.set_value(70)
+        sc.set_draw_value(False)
+        sc.connect("value-changed", lambda s: shutil.which("pactl") and _launch_cmd_bg(["pactl", "set-sink-volume", "@DEFAULT_SINK@", f"{int(s.get_value())}%"]))
+        mute_b = Gtk.Button(label="🔇")
+        mute_b.get_style_context().add_class("status-chip")
+        mute_b.connect("clicked", lambda _b: shutil.which("pactl") and _launch_cmd_bg(["pactl", "set-sink-mute", "@DEFAULT_SINK@", "toggle"]))
+        row.pack_start(sc, True, True, 0)
+        row.pack_end(mute_b, False, False, 0)
+        box.pack_start(row, False, False, 0)
+
+    elif wid == "calendar_mini":
+        cal = Gtk.Calendar()
+        box.pack_start(cal, True, True, 0)
+
+    elif wid == "uptime_kernel":
+        box.pack_start(_header("Аптайм ОС"), False, False, 0)
+        up_s = int(time.clock_gettime(time.CLOCK_BOOTTIME))
+        h, m = divmod(up_s // 60, 60)
+        lbl = Gtk.Label(label=f"Работает: {h} ч {m} мин\nЯдро: {os.uname().release}", xalign=0)
+        lbl.get_style_context().add_class("meta-label")
+        box.pack_start(lbl, False, False, 0)
+
+    elif wid == "pomodoro_timer":
+        box.pack_start(_header("Помодоро (25 мин)"), False, False, 0)
+        st = {"sec": 1500, "run": False}
+        tlbl = Gtk.Label(label="25:00", xalign=0)
+        tlbl.get_style_context().add_class("title-md")
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        b_start = Gtk.Button(label="Старт/Пауза")
+        b_start.get_style_context().add_class("status-chip")
+        b_rst = Gtk.Button(label="Сброс")
+        b_rst.get_style_context().add_class("status-chip")
+        b_start.connect("clicked", lambda _b: st.update({"run": not st["run"]}))
+        b_rst.connect("clicked", lambda _b: (st.update({"sec": 1500, "run": False}), tlbl.set_text("25:00")))
+        row.pack_start(b_start, False, False, 0)
+        row.pack_start(b_rst, False, False, 0)
+        box.pack_start(tlbl, False, False, 0)
+        box.pack_start(row, False, False, 0)
+
+        def _tick_pomo():
+            if not tlbl.get_parent():
+                return False
+            if st["run"] and st["sec"] > 0:
+                st["sec"] -= 1
+                mm, ss = divmod(st["sec"], 60)
+                tlbl.set_text(f"{mm:02d}:{ss:02d}")
+            return True
+
+        GLib.timeout_add_seconds(1, _tick_pomo)
+
+    elif wid == "calculator_mini":
+        box.pack_start(_header("Калькулятор"), False, False, 0)
+        ent = Gtk.Entry()
+        ent.set_placeholder_text("2+2*2")
+        res_lbl = Gtk.Label(label="= 0", xalign=1)
+        res_lbl.get_style_context().add_class("title-bold")
+
+        def _calc(_w):
+            expr = ent.get_text().strip()
+            allowed = set("0123456789+-*/().% ")
+            if expr and all(c in allowed for c in expr):
+                try:
+                    res_lbl.set_text(f"= {eval(expr, {'__builtins__': {}})}")
+                except Exception:
+                    res_lbl.set_text("Ошибка")
+
+        ent.connect("activate", _calc)
+        box.pack_start(ent, False, False, 0)
+        box.pack_start(res_lbl, False, False, 0)
+
+    elif wid == "cream_apps_hub":
+        box.pack_start(_header("Cream Suite"), False, False, 0)
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        for lbl, cmd in [("Файлы", "cream-files"), ("Настройки", "cream-settings"), ("Панель", "cream-panel")]:
+            b = Gtk.Button(label=lbl)
+            b.get_style_context().add_class("bevel-pill")
+            b.connect("clicked", lambda _b, c=cmd: shutil.which(c) and _launch_cmd_bg([c]))
+            row.pack_start(b, True, True, 0)
+        box.pack_start(row, False, False, 2)
+
+    elif wid == "clipboard_preview":
+        box.pack_start(_header("Буфер обмена"), False, False, 0)
+        lbl = Gtk.Label(label="Нажмите «Прочитать»", xalign=0)
+        lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        lbl.get_style_context().add_class("meta-label")
+        btn = Gtk.Button(label="Прочитать")
+        btn.get_style_context().add_class("status-chip")
+
+        def _read_cb(_b):
+            cb = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+            cb.request_text(lambda _c, txt: lbl.set_text((txt or "Пусто").strip()[:60] or "Пусто"))
+
+        btn.connect("clicked", _read_cb)
+        box.pack_start(lbl, False, False, 0)
+        box.pack_start(btn, False, False, 0)
+
+    elif wid == "world_clock":
+        box.pack_start(_header("Мировое время"), False, False, 0)
+        utc = datetime.datetime.now(datetime.timezone.utc)
+        lon = utc.strftime("%H:%M")
+        msk = (utc + datetime.timedelta(hours=3)).strftime("%H:%M")
+        tyo = (utc + datetime.timedelta(hours=9)).strftime("%H:%M")
+        lbl = Gtk.Label(label=f"UTC {lon}  •  MSK {msk}  •  TYO {tyo}", xalign=0)
+        lbl.get_style_context().add_class("title-md")
+        box.pack_start(lbl, False, False, 0)
+
+    elif wid == "quotes_daily":
+        box.pack_start(_header("Мысль дня"), False, False, 0)
+        lbl = Gtk.Label(label="«Простота — высшая степень утончённости.»", xalign=0)
+        lbl.set_line_wrap(True)
+        lbl.get_style_context().add_class("meta-label")
+        box.pack_start(lbl, False, False, 0)
+
+    elif wid == "power_actions":
+        box.pack_start(_header("Быстрые действия"), False, False, 0)
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        b_shot = Gtk.Button(label="📷 Снимок")
+        b_shot.get_style_context().add_class("bevel-pill")
+        b_shot.connect("clicked", lambda _b: shutil.which("cream-screenshot") and _launch_cmd_bg(["cream-screenshot"]))
+        b_lock = Gtk.Button(label="🔒 Блок")
+        b_lock.get_style_context().add_class("bevel-pill")
+        b_lock.connect("clicked", lambda _b: shutil.which("xdg-screensaver") and _launch_cmd_bg(["xdg-screensaver", "lock"]))
+        row.pack_start(b_shot, True, True, 0)
+        row.pack_start(b_lock, True, True, 0)
+        box.pack_start(row, False, False, 0)
+
+    else:
+        box.pack_start(_header(wcfg.get("title", wid)), False, False, 0)
+
+    return box
+
+
+WIDGET_TYPES = [
+    {
+        "id": w["id"],
+        "title": w.get("title", w.get("name", w["id"])),
+        "desc": w.get("desc", ""),
+        "col_span": w.get("col_span", w.get("default_w", 2)),
+        "row_span": w.get("row_span", w.get("default_h", 1)),
+    }
+    for w in WIDGET_CATALOG
+]

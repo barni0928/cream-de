@@ -1,0 +1,101 @@
+#!/usr/bin/env python3
+import os, sys, datetime, cairo
+sys.path.insert(0, "/usr/lib/cream-suite")
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk
+from cream_theme import apply_cream_style
+
+SKETCH_DIR = os.path.expanduser("~/.config/tablet-bevel-shell/sketches")
+PALETTE = [(0.18, 0.11, 0.05), (0.83, 0.52, 0.20), (0.71, 0.27, 0.19), (0.20, 0.45, 0.25), (0.22, 0.38, 0.62)]
+
+class CreamSketch(Gtk.Window):
+    def __init__(self):
+        super().__init__(title="Cream Sketch — Холст")
+        self.set_default_size(920, 620)
+        apply_cream_style(self)
+        os.makedirs(SKETCH_DIR, exist_ok=True)
+        self.color = PALETTE[0]
+        self.width = 4.0
+        self.surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, 1280, 800)
+        self._clear_surface()
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        root.set_border_width(10)
+        self.add(root)
+
+        bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        bar.get_style_context().add_class("cream-header-card")
+        for idx, col in enumerate(PALETTE):
+            b = Gtk.Button(label=f"● {idx+1}")
+            b.get_style_context().add_class("cream-btn")
+            b.connect("clicked", lambda _b, c=col: setattr(self, "color", c))
+            bar.pack_start(b, False, False, 0)
+        for lbl, w in [("Тонко", 2.0), ("Средне", 5.0), ("Толсто", 11.0)]:
+            b = Gtk.Button(label=lbl)
+            b.get_style_context().add_class("cream-btn")
+            b.connect("clicked", lambda _b, sz=w: setattr(self, "width", sz))
+            bar.pack_start(b, False, False, 0)
+        b_clr = Gtk.Button(label="Очистить")
+        b_clr.get_style_context().add_class("cream-btn")
+        b_clr.connect("clicked", lambda _b: (self._clear_surface(), self.area.queue_draw()))
+        b_sav = Gtk.Button(label="Сохранить PNG")
+        b_sav.get_style_context().add_class("cream-btn")
+        b_sav.get_style_context().add_class("accent")
+        b_sav.connect("clicked", self._save_png)
+        bar.pack_start(b_clr, False, False, 4)
+        bar.pack_end(b_sav, False, False, 0)
+        root.pack_start(bar, False, False, 0)
+
+        card = Gtk.Box()
+        card.get_style_context().add_class("cream-card")
+        self.area = Gtk.DrawingArea()
+        self.area.set_events(self.area.get_events() | 772)
+        self.area.connect("draw", self._on_draw)
+        self.area.connect("button-press-event", self._on_press)
+        self.area.connect("motion-notify-event", self._on_motion)
+        card.pack_start(self.area, True, True, 0)
+        root.pack_start(card, True, True, 0)
+        self._last = None
+
+    def _clear_surface(self):
+        cr = cairo.Context(self.surface)
+        cr.set_source_rgb(1.0, 0.992, 0.976)
+        cr.paint()
+
+    def _on_draw(self, _w, cr):
+        cr.set_source_surface(self.surface, 0, 0)
+        cr.paint()
+
+    def _on_press(self, _w, ev):
+        if ev.button == 1:
+            self._last = (ev.x, ev.y)
+            self._line_to(ev.x, ev.y)
+
+    def _on_motion(self, _w, ev):
+        if ev.state & 256 and self._last:
+            self._line_to(ev.x, ev.y)
+
+    def _line_to(self, x, y):
+        cr = cairo.Context(self.surface)
+        cr.set_source_rgb(*self.color)
+        cr.set_line_width(self.width)
+        cr.set_line_cap(cairo.LINE_CAP_ROUND)
+        cr.set_line_join(cairo.LINE_JOIN_ROUND)
+        px, py = self._last or (x, y)
+        cr.move_to(px, py)
+        cr.line_to(x, y)
+        cr.stroke()
+        self._last = (x, y)
+        self.area.queue_draw()
+
+    def _save_png(self, _b):
+        path = os.path.join(SKETCH_DIR, f"sketch_{datetime.datetime.now():%Y%m%d_%H%M%S}.png")
+        self.surface.write_to_png(path)
+        self.set_title(f"Cream Sketch — Сохранено: {os.path.basename(path)}")
+
+if __name__ == "__main__":
+    w = CreamSketch()
+    w.connect("destroy", Gtk.main_quit)
+    w.show_all()
+    Gtk.main()

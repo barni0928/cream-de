@@ -1,0 +1,79 @@
+#!/usr/bin/env python3
+"""Полный сборщик дампа окружения: tablet-bevel-shell, cream-suite, debian-store и game-vault."""
+import os
+from datetime import datetime
+
+TARGETS = [
+    "/etc/xdg/openbox/rc.xml",
+    "/etc/xdg/openbox/autostart",
+    os.path.expanduser("~/.config/openbox/rc.xml"),
+    os.path.expanduser("~/.config/openbox/autostart"),
+    "/usr/lib/tablet-bevel-shell",
+    "/usr/lib/tablet-bevel-apps",
+    "/usr/bin/debian-store",
+    "/usr/bin/game-vault",
+    "/usr/share/cream-suite",
+    "/usr/local/bin",
+]
+
+ALLOWED_EXT = {".py", ".css", ".xml", ".sh", ".json", ".desktop", ".ini", ".conf", ""}
+
+
+def is_text_file(path):
+    try:
+        with open(path, "rb") as f:
+            chunk = f.read(4096)
+        if b"\x00" in chunk:
+            return False
+        chunk.decode("utf-8")
+        return True
+    except Exception:
+        return False
+
+
+def collect_files():
+    seen = set()
+    files = []
+    for target in TARGETS:
+        if not os.path.exists(target):
+            continue
+        if os.path.isfile(target):
+            real = os.path.realpath(target)
+            if real not in seen and is_text_file(target):
+                seen.add(real)
+                files.append(target)
+        else:
+            for root, dirs, names in os.walk(target):
+                dirs[:] = [d for d in dirs if d not in ("__pycache__", ".git", "icons", "cache")]
+                for name in sorted(names):
+                    full = os.path.join(root, name)
+                    if "/usr/local/bin" in target and not (
+                        name.startswith(("cream", "tablet", "soda", "game-vault", "debian-store"))
+                    ):
+                        continue
+                    ext = os.path.splitext(name)[1].lower()
+                    if ext not in ALLOWED_EXT:
+                        continue
+                    real = os.path.realpath(full)
+                    if real not in seen and os.path.isfile(full) and is_text_file(full):
+                        seen.add(real)
+                        files.append(full)
+    return sorted(files)
+
+
+def main():
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    out_path = os.path.expanduser(f"~/de_full_dump_{ts}.txt")
+    files = collect_files()
+    with open(out_path, "w", encoding="utf-8") as out:
+        for fp in files:
+            out.write(f"=== FILE: {fp} ===\n")
+            with open(fp, "r", encoding="utf-8", errors="replace") as src:
+                out.write(src.read().rstrip() + "\n")
+            out.write("=== END FILE ===\n\n")
+    size_kb = os.path.getsize(out_path) // 1024
+    print(f"Сохранено файлов: {len(files)} -> {out_path} ({size_kb} КБ)")
+
+
+if __name__ == "__main__":
+    main()

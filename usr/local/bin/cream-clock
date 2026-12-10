@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+import datetime, os, shutil, subprocess, sys, time, gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk, GLib
+
+sys.path.insert(0, "/usr/lib/cream-suite")
+from cream_theme import apply_cream_style, safe_read_json, atomic_write_json
+
+CFG = os.path.expanduser("~/.config/tablet-bevel-shell/clock.json")
+RU_DAYS = ("Понедельник", "Вторник", "Среда", "Четверг", "Пятница", "Суббота", "Воскресенье")
+RU_MONTHS = ("", "января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября", "декабря")
+
+class CreamClockWindow(Gtk.Window):
+    def __init__(self):
+        super().__init__(title="Cream Clock — Часы, таймер и секундомер")
+        self.set_default_size(680, 520)
+        self.set_icon_name("preferences-system-time")
+        apply_cream_style(self)
+        self.cfg = safe_read_json(CFG, {"timer_minutes": 5})
+        if not isinstance(self.cfg, dict): self.cfg = {"timer_minutes": 5}
+        self.sw_running = False; self.sw_accum = 0.0; self.sw_start_mono = None
+        self.timer_rem = float(self.cfg.get("timer_minutes", 5)) * 60.0
+        self.timer_running = False; self.timer_end_mono = None
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10); root.set_border_width(14); self.add(root)
+        hdr = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2); hdr.get_style_context().add_class("cream-header-card")
+        t = Gtk.Label(label="⏰ Cream Clock", xalign=0); t.get_style_context().add_class("cream-title")
+        self.date_lbl = Gtk.Label(xalign=0); self.date_lbl.get_style_context().add_class("cream-subtitle")
+        hdr.pack_start(t, False, False, 0); hdr.pack_start(self.date_lbl, False, False, 0); root.pack_start(hdr, False, False, 0)
+
+        nb = Gtk.Notebook(); root.pack_start(nb, True, True, 0)
+        p1 = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10); p1.set_border_width(10)
+        c1 = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8); c1.get_style_context().add_class("cream-card")
+        self.big_clock = Gtk.Label(xalign=0.5); self.big_clock.get_style_context().add_class("cream-big-digits")
+        c1.pack_start(self.big_clock, False, False, 12)
+        self.tz_rows = []
+        for tz_label, off in [("Москва (UTC+3)", 3), ("Рига / Киев (UTC+2)", 2), ("Лондон (UTC+0)", 0), ("Токио (UTC+9)", 9), ("Нью-Йорк (UTC-5)", -5)]:
+            l = Gtk.Label(xalign=0); l.get_style_context().add_class("cream-subtitle"); c1.pack_start(l, False, False, 0)
+            self.tz_rows.append((tz_label, off, l))
+        p1.pack_start(c1, True, True, 0); nb.append_page(p1, Gtk.Label(label="Часы"))
+
+        p2 = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10); p2.set_border_width(10)
+        c2 = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10); c2.get_style_context().add_class("cream-card")
+        self.sw_lbl = Gtk.Label(label="00:00.0"); self.sw_lbl.get_style_context().add_class("cream-big-digits"); c2.pack_start(self.sw_lbl, True, True, 8)
+        row2 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        b_go = Gtk.Button(label="Старт / Пауза"); b_go.get_style_context().add_class("cream-btn"); b_go.get_style_context().add_class("accent"); b_go.connect("clicked", self.on_sw_toggle)
+        b_rst = Gtk.Button(label="Сброс"); b_rst.get_style_context().add_class("cream-btn"); b_rst.connect("clicked", self.on_sw_reset)
+        row2.pack_start(b_go, True, True, 0); row2.pack_start(b_rst, True, True, 0); c2.pack_end(row2, False, False, 0)
+        p2.pack_start(c2, True, True, 0); nb.append_page(p2, Gtk.Label(label="Секундомер"))
+
+        p3 = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10); p3.set_border_width(10)
+        c3 = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10); c3.get_style_context().add_class("cream-card")
+        m_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8); m_row.pack_start(Gtk.Label(label="Минут:"), False, False, 0)
+        self.min_spin = Gtk.SpinButton.new_with_range(1, 180, 1); self.min_spin.set_value(int(self.cfg.get("timer_minutes", 5)))
+        m_row.pack_start(self.min_spin, False, False, 0)
+        for pm in (1, 5, 10, 25):
+            pb = Gtk.Button(label=f"{pm}м"); pb.get_style_context().add_class("cream-btn"); pb.connect("clicked", lambda _b, m=pm: self.set_preset(m))
+            m_row.pack_start(pb, False, False, 0)
+        c3.pack_start(m_row, False, False, 0)
+        self.tm_lbl = Gtk.Label(label="05:00"); self.tm_lbl.get_style_context().add_class("cream-big-digits"); c3.pack_start(self.tm_lbl, True, True, 0)
+        row3 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        bt_go = Gtk.Button(label="Старт / Пауза"); bt_go.get_style_context().add_class("cream-btn"); bt_go.get_style_context().add_class("accent"); bt_go.connect("clicked", self.on_tm_toggle)
+        bt_set = Gtk.Button(label="Сбросить"); bt_set.get_style_context().add_class("cream-btn"); bt_set.connect("clicked", lambda _b: self.set_preset(int(self.min_spin.get_value())))
+        row3.pack_start(bt_go, True, True, 0); row3.pack_start(bt_set, True, True, 0); c3.pack_end(row3, False, False, 0)
+        p3.pack_start(c3, True, True, 0); nb.append_page(p3, Gtk.Label(label="Таймер"))
+
+        self._tick(); GLib.timeout_add(80, self._tick)
+
+    def on_sw_toggle(self, _b):
+        now_m = time.monotonic()
+        if self.sw_running: self.sw_accum += now_m - (self.sw_start_mono or now_m); self.sw_running = False
+        else: self.sw_start_mono = now_m; self.sw_running = True
+
+    def on_sw_reset(self, _b): self.sw_running = False; self.sw_accum = 0.0; self.sw_start_mono = None
+
+    def set_preset(self, mins):
+        self.min_spin.set_value(mins); self.timer_running = False; self.timer_rem = float(mins) * 60.0
+        self.cfg["timer_minutes"] = mins; atomic_write_json(CFG, self.cfg)
+
+    def on_tm_toggle(self, _b):
+        if self.timer_running:
+            self.timer_rem = max(0.0, (self.timer_end_mono or time.monotonic()) - time.monotonic()); self.timer_running = False
+        else:
+            if self.timer_rem <= 0.1: self.timer_rem = float(self.min_spin.get_value()) * 60.0
+            self.timer_end_mono = time.monotonic() + self.timer_rem; self.timer_running = True
+
+    def _tick(self):
+        now = datetime.datetime.now(); utc = datetime.datetime.now(datetime.timezone.utc)
+        self.big_clock.set_text(now.strftime("%H:%M:%S"))
+        self.date_lbl.set_text(f"{RU_DAYS[now.weekday()]}, {now.day} {RU_MONTHS[now.month]} {now.year}")
+        for tz_label, off, lbl in self.tz_rows:
+            lbl.set_text(f"{tz_label}: {(utc + datetime.timedelta(hours=off)).strftime('%H:%M')}")
+        cur_sw = self.sw_accum + ((time.monotonic() - (self.sw_start_mono or time.monotonic())) if self.sw_running else 0.0)
+        mins, rem = divmod(cur_sw, 60.0); self.sw_lbl.set_text(f"{int(mins):02d}:{rem:04.1f}")
+        if self.timer_running and self.timer_end_mono:
+            self.timer_rem = max(0.0, self.timer_end_mono - time.monotonic())
+            if self.timer_rem <= 0.0:
+                self.timer_running = False
+                if shutil.which("notify-send"):
+                    subprocess.Popen(["notify-send", "Cream Clock", "Таймер завершил отсчёт!"])
+                elif shutil.which("zenity"):
+                    subprocess.Popen(["zenity", "--info", "--title=Cream Clock", "--text=Таймер завершил отсчёт!"])
+        m, s = divmod(int(round(self.timer_rem)), 60); self.tm_lbl.set_text(f"{m:02d}:{s:02d}")
+        return True
+
+if __name__ == "__main__":
+    win = CreamClockWindow(); win.connect("destroy", Gtk.main_quit); win.show_all(); Gtk.main()

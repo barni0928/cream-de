@@ -1,0 +1,564 @@
+#!/usr/bin/env python3
+import os
+import re
+import shutil
+import subprocess
+import threading
+import gi
+
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk, Gdk, GLib
+
+CSS = """
+window, .background {
+    background-color: #f4efe6;
+    color: #2c241b;
+    font-family: "Noto Sans", "DejaVu Sans", sans-serif;
+}
+.sidebar {
+    background-color: #ebe3d5;
+    border-right: 1px solid #d5c9b8;
+}
+.sidebar row {
+    padding: 12px 16px;
+    border-radius: 10px;
+    margin: 3px 8px;
+}
+.sidebar row:selected {
+    background-color: #d9cbb8;
+    color: #1f1912;
+    font-weight: bold;
+    box-shadow: inset 0 1px 0 rgba(255,255,255,0.6), 0 1px 2px rgba(0,0,0,0.08);
+}
+.card {
+    background-color: #fbf8f2;
+    border: 1px solid #dcd0bf;
+    border-radius: 14px;
+    padding: 16px;
+    box-shadow: inset 0 1px 0 rgba(255,255,255,0.9), 0 2px 6px rgba(60,45,30,0.06);
+}
+.section-title {
+    font-size: 18px;
+    font-weight: bold;
+    color: #2c241b;
+}
+.card-title {
+    font-size: 14px;
+    font-weight: bold;
+    color: #3d3124;
+}
+.dim-label {
+    color: #786a58;
+    font-size: 12px;
+}
+button {
+    background-image: linear-gradient(to bottom, #fdfbf7, #ede5d8);
+    border: 1px solid #c9bba6;
+    border-radius: 10px;
+    padding: 8px 14px;
+    color: #2c241b;
+    box-shadow: inset 0 1px 0 rgba(255,255,255,0.85), 0 1px 2px rgba(0,0,0,0.06);
+}
+button:hover {
+    background-image: linear-gradient(to bottom, #ffffff, #f3ece0);
+}
+button:active {
+    background-image: linear-gradient(to bottom, #e3d9c8, #ede5d8);
+}
+button.suggested-action {
+    background-image: linear-gradient(to bottom, #c97d42, #ad632b);
+    border-color: #8f4e1e;
+    color: #ffffff;
+    font-weight: bold;
+}
+button.destructive-action {
+    background-image: linear-gradient(to bottom, #c95242, #a83b2c);
+    border-color: #872b1e;
+    color: #ffffff;
+}
+entry, combobox button {
+    background-color: #ffffff;
+    border: 1px solid #c9bba6;
+    border-radius: 8px;
+    padding: 6px 10px;
+}
+"""
+
+def run_cmd(cmd, timeout=6):
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return res.returncode, res.stdout.strip(), res.stderr.strip()
+    except Exception as e:
+        return 1, "", str(e)
+
+
+class CreamSettingsApp(Gtk.Window):
+    def __init__(self):
+        super().__init__(title="Cream Settings — Центр управления")
+        self.set_default_size(940, 620)
+        self.set_position(Gtk.WindowPosition.CENTER)
+
+        prov = Gtk.CssProvider()
+        prov.load_from_data(CSS.encode("utf-8"))
+        Gtk.StyleContext.add_provider_for_screen(
+            Gdk.Screen.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+
+        root = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        self.add(root)
+
+        side_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        side_box.set_size_request(240, -1)
+        side_box.get_style_context().add_class("sidebar")
+        root.pack_start(side_box, False, False, 0)
+
+        hdr = Gtk.Label(label="Центр управления")
+        hdr.set_xalign(0)
+        hdr.set_margin_top(18)
+        hdr.set_margin_bottom(8)
+        hdr.set_margin_start(18)
+        hdr.get_style_context().add_class("section-title")
+        side_box.pack_start(hdr, False, False, 0)
+
+        self.listbox = Gtk.ListBox()
+        self.listbox.set_selection_mode(Gtk.SelectionMode.SINGLE)
+        side_box.pack_start(self.listbox, True, True, 0)
+
+        self.stack = Gtk.Stack()
+        self.stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+        self.stack.set_transition_duration(150)
+
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.add(self.stack)
+        root.pack_start(scroll, True, True, 0)
+
+        pages = [
+            ("network", "🌐  Сеть и Wi-Fi", self.build_network_page),
+            ("sound", "🔊  Звук и микрофон", self.build_sound_page),
+            ("bluetooth", "📡  Bluetooth", self.build_bluetooth_page),
+            ("display", "🖥  Экран и масштаб", self.build_display_page),
+            ("keyboard", "⌨  Клавиатура и язык", self.build_keyboard_page),
+            ("power", "🔋  Питание и сон", self.build_power_page),
+            ("system", "🎨  Система и экосистема", self.build_system_page),
+        ]
+
+        for pid, title, builder in pages:
+            row = Gtk.ListBoxRow()
+            lbl = Gtk.Label(label=title, xalign=0)
+            row.add(lbl)
+            row.page_id = pid
+            self.listbox.add(row)
+
+            page_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+            page_box.set_margin_top(22)
+            page_box.set_margin_bottom(22)
+            page_box.set_margin_start(24)
+            page_box.set_margin_end(24)
+            builder(page_box)
+            self.stack.add_named(page_box, pid)
+
+        self.listbox.connect("row-selected", self.on_row_selected)
+        self.listbox.select_row(self.listbox.get_row_at_index(0))
+
+    def on_row_selected(self, _lb, row):
+        if row:
+            self.stack.set_visible_child_name(row.page_id)
+
+    def make_card(self, title, subtitle=None):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        box.get_style_context().add_class("card")
+        t = Gtk.Label(label=title, xalign=0)
+        t.get_style_context().add_class("card-title")
+        box.pack_start(t, False, False, 0)
+        if subtitle:
+            s = Gtk.Label(label=subtitle, xalign=0)
+            s.set_line_wrap(True)
+            s.get_style_context().add_class("dim-label")
+            box.pack_start(s, False, False, 0)
+        return box
+
+    def build_network_page(self, parent):
+        hdr = Gtk.Label(label="Сеть и беспроводные подключения", xalign=0)
+        hdr.get_style_context().add_class("section-title")
+        parent.pack_start(hdr, False, False, 0)
+
+        card_status = self.make_card("Текущее подключение")
+        self.net_status_lbl = Gtk.Label(label="Проверка состояния сети...", xalign=0)
+        card_status.pack_start(self.net_status_lbl, False, False, 0)
+
+        btn_row = Gtk.Box(spacing=10)
+        scan_btn = Gtk.Button(label="Обновить список Wi-Fi")
+        scan_btn.connect("clicked", lambda *_: self.refresh_wifi())
+        btn_row.pack_start(scan_btn, False, False, 0)
+        card_status.pack_start(btn_row, False, False, 0)
+        parent.pack_start(card_status, False, False, 0)
+
+        card_wifi = self.make_card("Доступные сети Wi-Fi", "Выберите сеть для подключения")
+        self.wifi_list = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        card_wifi.pack_start(self.wifi_list, False, False, 0)
+        parent.pack_start(card_wifi, False, False, 0)
+
+        GLib.idle_add(self.refresh_wifi)
+
+    def refresh_wifi(self):
+        for ch in self.wifi_list.get_children():
+            self.wifi_list.remove(ch)
+        self.net_status_lbl.set_text("Сканирование интерфейсов...")
+
+        def worker():
+            rc, dev_out, _ = run_cmd(["nmcli", "-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "dev"])
+            status_lines = []
+            if rc == 0 and dev_out:
+                for line in dev_out.splitlines():
+                    parts = line.split(":")
+                    if len(parts) >= 4 and parts[1] != "loopback":
+                        status_lines.append(f"• {parts[0]} ({parts[1]}): {parts[2]} — {parts[3] or 'нет'}")
+            status_text = "\n".join(status_lines) if status_lines else "NetworkManager не обнаружил активных интерфейсов"
+
+            rc2, wifi_out, _ = run_cmd(["nmcli", "-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY", "dev", "wifi", "list"], timeout=10)
+            nets = []
+            seen = set()
+            if rc2 == 0 and wifi_out:
+                for line in wifi_out.splitlines():
+                    parts = line.split(":")
+                    if len(parts) >= 4:
+                        in_use, ssid, sig, sec = parts[0], parts[1], parts[2], parts[3]
+                        if ssid and ssid not in seen:
+                            seen.add(ssid)
+                            nets.append((in_use == "*", ssid, sig, sec))
+
+            def update_ui():
+                self.net_status_lbl.set_text(status_text)
+                if not nets:
+                    lbl = Gtk.Label(label="Wi-Fi сети не найдены или Wi-Fi адаптер отсутствует.", xalign=0)
+                    lbl.get_style_context().add_class("dim-label")
+                    self.wifi_list.pack_start(lbl, False, False, 0)
+                else:
+                    for active, ssid, sig, sec in nets[:12]:
+                        row = Gtk.Box(spacing=10)
+                        mark = "✓ " if active else "   "
+                        lbl = Gtk.Label(label=f"{mark}{ssid}  ({sig}%, {sec or 'Открытая'})", xalign=0)
+                        row.pack_start(lbl, True, True, 0)
+                        btn = Gtk.Button(label="Подключено" if active else "Подключить")
+                        btn.set_sensitive(not active)
+                        btn.connect("clicked", lambda _b, s=ssid, sc=sec: self.connect_wifi_dialog(s, sc))
+                        row.pack_end(btn, False, False, 0)
+                        self.wifi_list.pack_start(row, False, False, 0)
+                self.wifi_list.show_all()
+
+            GLib.idle_add(update_ui)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def connect_wifi_dialog(self, ssid, sec):
+        if not sec or sec == "--":
+            threading.Thread(target=lambda: (run_cmd(["nmcli", "dev", "wifi", "connect", ssid], timeout=15), GLib.idle_add(self.refresh_wifi)), daemon=True).start()
+            return
+        dlg = Gtk.Dialog(title=f"Подключение к {ssid}", transient_for=self, flags=0)
+        dlg.add_buttons(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL, "Подключить", Gtk.ResponseType.OK)
+        box = dlg.get_content_area()
+        box.set_spacing(8)
+        box.set_margin_top(12)
+        box.set_margin_bottom(12)
+        box.set_margin_start(12)
+        box.set_margin_end(12)
+        box.add(Gtk.Label(label=f"Введите пароль для сети «{ssid}»:", xalign=0))
+        ent = Gtk.Entry()
+        ent.set_visibility(False)
+        box.add(ent)
+        dlg.show_all()
+        resp = dlg.run()
+        pwd = ent.get_text()
+        dlg.destroy()
+        if resp == Gtk.ResponseType.OK and pwd:
+            def do_conn():
+                run_cmd(["nmcli", "dev", "wifi", "connect", ssid, "password", pwd], timeout=15)
+                GLib.idle_add(self.refresh_wifi)
+            threading.Thread(target=do_conn, daemon=True).start()
+
+    def build_sound_page(self, parent):
+        hdr = Gtk.Label(label="Звук и аудиоустройства", xalign=0)
+        hdr.get_style_context().add_class("section-title")
+        parent.pack_start(hdr, False, False, 0)
+
+        card = self.make_card("Громкость вывода", "Управление через PulseAudio / PipeWire")
+        vol_row = Gtk.Box(spacing=12)
+        self.vol_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 150, 5)
+        self.vol_scale.set_value(80)
+        self.vol_scale.set_hexpand(True)
+        self.vol_scale.connect("value-changed", self.on_vol_changed)
+        vol_row.pack_start(self.vol_scale, True, True, 0)
+
+        mute_btn = Gtk.Button(label="Без звука / Вкл")
+        mute_btn.connect("clicked", lambda *_: shutil.which("pactl") and subprocess.Popen(["pactl", "set-sink-mute", "@DEFAULT_SINK@", "toggle"]))
+        vol_row.pack_end(mute_btn, False, False, 0)
+        card.pack_start(vol_row, False, False, 0)
+
+        sink_row = Gtk.Box(spacing=10)
+        sink_row.pack_start(Gtk.Label(label="Устройство вывода:", xalign=0), False, False, 0)
+        self.sink_combo = Gtk.ComboBoxText()
+        self.sink_combo.connect("changed", self.on_sink_changed)
+        sink_row.pack_start(self.sink_combo, True, True, 0)
+        card.pack_start(sink_row, False, False, 0)
+        parent.pack_start(card, False, False, 0)
+
+        GLib.idle_add(self.load_audio_state)
+
+    def load_audio_state(self):
+        rc, out, _ = run_cmd(["pactl", "get-sink-volume", "@DEFAULT_SINK@"])
+        if rc == 0:
+            m = re.search(r"(\d+)%", out)
+            if m:
+                self.vol_scale.set_value(int(m.group(1)))
+        rc2, sinks, _ = run_cmd(["pactl", "list", "short", "sinks"])
+        self.sink_combo.remove_all()
+        if rc2 == 0 and sinks:
+            for line in sinks.splitlines():
+                parts = line.split("\t")
+                if len(parts) >= 2:
+                    self.sink_combo.append(parts[1], parts[1])
+            self.sink_combo.set_active(0)
+
+    def on_vol_changed(self, scale):
+        val = int(scale.get_value())
+        if shutil.which("pactl"):
+            subprocess.Popen(["pactl", "set-sink-volume", "@DEFAULT_SINK@", f"{val}%"])
+
+    def on_sink_changed(self, combo):
+        sid = combo.get_active_id()
+        if sid and shutil.which("pactl"):
+            subprocess.Popen(["pactl", "set-default-sink", sid])
+
+    def build_bluetooth_page(self, parent):
+        hdr = Gtk.Label(label="Bluetooth устройства", xalign=0)
+        hdr.get_style_context().add_class("section-title")
+        parent.pack_start(hdr, False, False, 0)
+
+        card = self.make_card("Адаптер и сопряжённые устройства")
+        top = Gtk.Box(spacing=10)
+        btn_on = Gtk.Button(label="Включить Bluetooth")
+        btn_on.connect("clicked", lambda *_: (run_cmd(["bluetoothctl", "power", "on"]), self.refresh_bt()))
+        btn_off = Gtk.Button(label="Выключить")
+        btn_off.connect("clicked", lambda *_: (run_cmd(["bluetoothctl", "power", "off"]), self.refresh_bt()))
+        btn_ref = Gtk.Button(label="Обновить список")
+        btn_ref.connect("clicked", lambda *_: self.refresh_bt())
+        top.pack_start(btn_on, False, False, 0)
+        top.pack_start(btn_off, False, False, 0)
+        top.pack_start(btn_ref, False, False, 0)
+        card.pack_start(top, False, False, 0)
+
+        self.bt_list = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        card.pack_start(self.bt_list, False, False, 0)
+        parent.pack_start(card, False, False, 0)
+        GLib.idle_add(self.refresh_bt)
+
+    def refresh_bt(self):
+        for ch in self.bt_list.get_children():
+            self.bt_list.remove(ch)
+        rc, out, _ = run_cmd(["bluetoothctl", "devices"])
+        if rc != 0 or not out:
+            lbl = Gtk.Label(label="Устройства Bluetooth не найдены или служба bluez не запущена.", xalign=0)
+            lbl.get_style_context().add_class("dim-label")
+            self.bt_list.pack_start(lbl, False, False, 0)
+        else:
+            for line in out.splitlines():
+                parts = line.split(" ", 2)
+                if len(parts) == 3:
+                    mac, name = parts[1], parts[2]
+                    row = Gtk.Box(spacing=10)
+                    row.pack_start(Gtk.Label(label=f"{name} ({mac})", xalign=0), True, True, 0)
+                    b_conn = Gtk.Button(label="Подключить")
+                    b_conn.connect("clicked", lambda _b, m=mac: threading.Thread(target=run_cmd, args=(["bluetoothctl", "connect", m], 10), daemon=True).start())
+                    row.pack_end(b_conn, False, False, 0)
+                    self.bt_list.pack_start(row, False, False, 0)
+        self.bt_list.show_all()
+
+    def build_display_page(self, parent):
+        hdr = Gtk.Label(label="Экран, разрешение и масштаб", xalign=0)
+        hdr.get_style_context().add_class("section-title")
+        parent.pack_start(hdr, False, False, 0)
+
+        card = self.make_card("Параметры дисплея (xrandr)")
+        row1 = Gtk.Box(spacing=10)
+        row1.pack_start(Gtk.Label(label="Выходной монитор:", xalign=0), False, False, 0)
+        self.out_combo = Gtk.ComboBoxText()
+        row1.pack_start(self.out_combo, True, True, 0)
+        card.pack_start(row1, False, False, 0)
+
+        row2 = Gtk.Box(spacing=10)
+        row2.pack_start(Gtk.Label(label="Разрешение:", xalign=0), False, False, 0)
+        self.res_combo = Gtk.ComboBoxText()
+        row2.pack_start(self.res_combo, True, True, 0)
+        card.pack_start(row2, False, False, 0)
+
+        row3 = Gtk.Box(spacing=10)
+        row3.pack_start(Gtk.Label(label="Поворот экрана:", xalign=0), False, False, 0)
+        self.rot_combo = Gtk.ComboBoxText()
+        for r_id, r_name in [("normal", "Обычный (альбомный)"), ("left", "Поворот влево (90°)"), ("right", "Поворот вправо (270°)"), ("inverted", "Перевёрнутый (180°)")]:
+            self.rot_combo.append(r_id, r_name)
+        self.rot_combo.set_active(0)
+        row3.pack_start(self.rot_combo, True, True, 0)
+        card.pack_start(row3, False, False, 0)
+
+        apply_btn = Gtk.Button(label="Применить параметры экрана")
+        apply_btn.get_style_context().add_class("suggested-action")
+        apply_btn.connect("clicked", self.apply_display)
+        card.pack_start(apply_btn, False, False, 0)
+        parent.pack_start(card, False, False, 0)
+
+        GLib.idle_add(self.load_xrandr)
+
+    def load_xrandr(self):
+        rc, out, _ = run_cmd(["xrandr", "--query"])
+        if rc != 0:
+            return
+        cur_out = None
+        modes = []
+        for line in out.splitlines():
+            if " connected" in line:
+                cur_out = line.split()[0]
+                self.out_combo.append(cur_out, cur_out)
+            elif cur_out and line.startswith("   "):
+                mode = line.split()[0]
+                if "x" in mode and mode not in modes:
+                    modes.append(mode)
+        self.out_combo.set_active(0)
+        for m in modes:
+            self.res_combo.append(m, m)
+        if modes:
+            self.res_combo.set_active(0)
+
+    def apply_display(self, _btn):
+        out = self.out_combo.get_active_id()
+        res = self.res_combo.get_active_id()
+        rot = self.rot_combo.get_active_id() or "normal"
+        if out and res:
+            run_cmd(["xrandr", "--output", out, "--mode", res, "--rotate", rot])
+
+    def build_keyboard_page(self, parent):
+        hdr = Gtk.Label(label="Клавиатура и раскладки ввода", xalign=0)
+        hdr.get_style_context().add_class("section-title")
+        parent.pack_start(hdr, False, False, 0)
+
+        card = self.make_card("Раскладки и клавиша переключения", "Применяется мгновенно для всей X11-сессии")
+        row1 = Gtk.Box(spacing=10)
+        row1.pack_start(Gtk.Label(label="Набор раскладок:", xalign=0), False, False, 0)
+        self.kb_combo = Gtk.ComboBoxText()
+        presets = [
+            ("us,ru", "Английская (US) + Русская (RU)"),
+            ("us,ru,ua", "Английская (US) + Русская (RU) + Украинская (UA)"),
+            ("us,lv", "Английская (US) + Латышская (LV)"),
+            ("us,de", "Английская (US) + Немецкая (DE)"),
+            ("us", "Только Английская (US)"),
+        ]
+        for pid, pname in presets:
+            self.kb_combo.append(pid, pname)
+        self.kb_combo.set_active(0)
+        row1.pack_start(self.kb_combo, True, True, 0)
+        card.pack_start(row1, False, False, 0)
+
+        row2 = Gtk.Box(spacing=10)
+        row2.pack_start(Gtk.Label(label="Комбинация переключения:", xalign=0), False, False, 0)
+        self.grp_combo = Gtk.ComboBoxText()
+        opts = [
+            ("grp:alt_shift_toggle", "Alt + Shift"),
+            ("grp:ctrl_shift_toggle", "Ctrl + Shift"),
+            ("grp:win_space_toggle", "Super (Win) + Пробел"),
+            ("grp:caps_toggle", "Caps Lock"),
+        ]
+        for oid, oname in opts:
+            self.grp_combo.append(oid, oname)
+        self.grp_combo.set_active(0)
+        row2.pack_start(self.grp_combo, True, True, 0)
+        card.pack_start(row2, False, False, 0)
+
+        btn = Gtk.Button(label="Применить раскладку")
+        btn.get_style_context().add_class("suggested-action")
+        btn.connect("clicked", self.apply_keyboard)
+        card.pack_start(btn, False, False, 0)
+        parent.pack_start(card, False, False, 0)
+
+    def apply_keyboard(self, _btn):
+        layouts = self.kb_combo.get_active_id() or "us,ru"
+        opt = self.grp_combo.get_active_id() or "grp:alt_shift_toggle"
+        run_cmd(["setxkbmap", "-layout", layouts, "-option", "", "-option", opt])
+        cfg_dir = os.path.expanduser("~/.config/tablet-bevel-shell")
+        os.makedirs(cfg_dir, exist_ok=True)
+        with open(os.path.join(cfg_dir, "keyboard.conf"), "w", encoding="utf-8") as f:
+            f.write(f"LAYOUTS={layouts}\nOPTION={opt}\n")
+
+    def build_power_page(self, parent):
+        hdr = Gtk.Label(label="Питание и энергосбережение", xalign=0)
+        hdr.get_style_context().add_class("section-title")
+        parent.pack_start(hdr, False, False, 0)
+
+        card = self.make_card("Состояние батареи и отключение экрана")
+        bat_txt = "Питание от сети (батарея не обнаружена)"
+        rc_e, devs, _ = run_cmd(["upower", "-e"])
+        if rc_e == 0 and devs:
+            bat_dev = next((d for d in devs.splitlines() if "battery" in d.lower()), "")
+            if bat_dev:
+                rc, bat_out, _ = run_cmd(["upower", "-i", bat_dev])
+                if rc == 0 and "percentage:" in bat_out:
+                    perc = re.search(r"percentage:\s+(\S+)", bat_out)
+                    state = re.search(r"state:\s+(\S+)", bat_out)
+                    if perc:
+                        bat_txt = f"Заряд батареи: {perc.group(1)} ({state.group(1) if state else ''})"
+        card.pack_start(Gtk.Label(label=bat_txt, xalign=0), False, False, 0)
+
+        row = Gtk.Box(spacing=10)
+        row.pack_start(Gtk.Label(label="Гасить экран через:", xalign=0), False, False, 0)
+        self.dpms_combo = Gtk.ComboBoxText()
+        for sec, title in [("300", "5 минут"), ("900", "15 минут"), ("1800", "30 минут"), ("0", "Никогда (режим презентации)")]:
+            self.dpms_combo.append(sec, title)
+        self.dpms_combo.set_active(1)
+        row.pack_start(self.dpms_combo, True, True, 0)
+
+        btn = Gtk.Button(label="Применить")
+        btn.connect("clicked", self.apply_power)
+        row.pack_end(btn, False, False, 0)
+        card.pack_start(row, False, False, 0)
+        parent.pack_start(card, False, False, 0)
+
+    def apply_power(self, _btn):
+        sec = int(self.dpms_combo.get_active_id() or "900")
+        if sec == 0:
+            run_cmd(["xset", "s", "off", "-dpms"])
+        else:
+            run_cmd(["xset", "s", str(sec), "+dpms", "dpms", str(sec), str(sec), str(sec)])
+
+    def build_system_page(self, parent):
+        hdr = Gtk.Label(label="Оформление, приложения и система", xalign=0)
+        hdr.get_style_context().add_class("section-title")
+        parent.pack_start(hdr, False, False, 0)
+
+        card_tools = self.make_card("Инструменты экосистемы Cream & Debian", "Быстрый переход к настройке оболочки и установке ПО")
+        grid = Gtk.Grid(column_spacing=10, row_spacing=10)
+        tools = [
+            ("Настройка панели и дока", ["cream-panel"]),
+            ("Виджеты рабочего стола", ["cream-widgets"]),
+            ("Обои и галерея", ["cream-photos"]),
+            ("Центр приложений и драйверов", ["debian-store"]),
+            ("Игровой каталог Game Vault", ["game-vault"]),
+        ]
+        for idx, (label, cmd) in enumerate(tools):
+            b = Gtk.Button(label=label)
+            b.set_hexpand(True)
+            b.connect("clicked", lambda _b, c=cmd: subprocess.Popen(c))
+            grid.attach(b, idx % 2, idx // 2, 1, 1)
+        card_tools.pack_start(grid, False, False, 0)
+        parent.pack_start(card_tools, False, False, 0)
+
+        card_info = self.make_card("О системе")
+        _, uname, _ = run_cmd(["uname", "-srm"])
+        _, os_rel, _ = run_cmd(["sh", "-c", ". /etc/os-release && echo \"$PRETTY_NAME\""])
+        card_info.pack_start(Gtk.Label(label=f"ОС: {os_rel or 'Debian GNU/Linux'} (Cream Edition)\nЯдро: {uname}\nОболочка: Tablet Bevel Shell v1.3.1 + Openbox", xalign=0), False, False, 0)
+        parent.pack_start(card_info, False, False, 0)
+
+
+if __name__ == "__main__":
+    app = CreamSettingsApp()
+    app.connect("destroy", Gtk.main_quit)
+    app.show_all()
+    Gtk.main()

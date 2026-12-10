@@ -1,0 +1,146 @@
+#!/usr/bin/env python3
+import os, sys, datetime
+sys.path.insert(0, "/usr/lib/cream-suite")
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk, GLib
+from cream_theme import apply_cream_style, align_btn_left
+
+CFG_DIR = os.path.expanduser("~/.config/tablet-bevel-shell")
+NOTES_DIR = os.path.join(CFG_DIR, "notes")
+QUICK_FILE = os.path.join(CFG_DIR, "quick-note.txt")
+
+class CreamNotes(Gtk.Window):
+    def __init__(self):
+        super().__init__(title="Cream Notes — Заметки")
+        self.set_default_size(820, 540)
+        apply_cream_style(self)
+        os.makedirs(NOTES_DIR, exist_ok=True)
+        self.current_path = QUICK_FILE
+        self._save_tid = None
+
+        root = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        root.set_border_width(12)
+        self.add(root)
+
+        side = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        side.set_size_request(230, -1)
+        side.get_style_context().add_class("cream-sidebar")
+        b_new = Gtk.Button(label="＋ Новая заметка")
+        b_new.get_style_context().add_class("cream-btn")
+        b_new.get_style_context().add_class("accent")
+        b_new.connect("clicked", self._new_note)
+        side.pack_start(b_new, False, False, 0)
+
+        self.listbox = Gtk.ListBox()
+        self.listbox.connect("row-selected", self._on_select)
+        sc = Gtk.ScrolledWindow()
+        sc.add(self.listbox)
+        side.pack_start(sc, True, True, 0)
+        root.pack_start(side, False, False, 0)
+
+        right = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        hdr.get_style_context().add_class("cream-header-card")
+        self.title_lbl = Gtk.Label(label="Главная заметка (Виджет)", xalign=0)
+        self.title_lbl.get_style_context().add_class("cream-title")
+        self.stat_lbl = Gtk.Label(label="Сохранено", xalign=1)
+        self.stat_lbl.get_style_context().add_class("cream-subtitle")
+        b_del = Gtk.Button(label="Удалить")
+        b_del.get_style_context().add_class("cream-btn")
+        b_del.get_style_context().add_class("danger")
+        b_del.connect("clicked", self._delete_note)
+        hdr.pack_start(self.title_lbl, True, True, 0)
+        hdr.pack_start(self.stat_lbl, False, False, 4)
+        hdr.pack_start(b_del, False, False, 0)
+        right.pack_start(hdr, False, False, 0)
+
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        card.get_style_context().add_class("cream-card")
+        self.tv = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR)
+        self.tv.get_style_context().add_class("cream-textview")
+        self.tv.set_left_margin(10); self.tv.set_right_margin(10)
+        self.tv.set_top_margin(10); self.tv.set_bottom_margin(10)
+        self.buf = self.tv.get_buffer()
+        self.buf.connect("changed", self._on_text_changed)
+        sc2 = Gtk.ScrolledWindow()
+        sc2.add(self.tv)
+        card.pack_start(sc2, True, True, 0)
+        right.pack_start(card, True, True, 0)
+        root.pack_start(right, True, True, 0)
+
+        self._reload_list()
+        self._load_file(QUICK_FILE, "Главная заметка (Виджет)")
+
+    def _reload_list(self):
+        for r in self.listbox.get_children():
+            self.listbox.remove(r)
+        items = [("⭐ Главная заметка", QUICK_FILE)]
+        for fn in sorted(os.listdir(NOTES_DIR), reverse=True):
+            if fn.endswith(".txt"):
+                items.append((fn[:-4], os.path.join(NOTES_DIR, fn)))
+        for name, path in items:
+            lbl = Gtk.Label(label=name, xalign=0)
+            row = Gtk.ListBoxRow()
+            row.path = path; row.note_title = name
+            row.add(lbl)
+            self.listbox.add(row)
+        self.listbox.show_all()
+
+    def _on_select(self, _lb, row):
+        if row:
+            self._load_file(row.path, row.note_title)
+
+    def _load_file(self, path, title):
+        self._flush_save()
+        self.current_path = path
+        self.title_lbl.set_text(title)
+        if os.path.isfile(path):
+            with open(path, "r", encoding="utf-8") as f_r:
+                txt = f_r.read()
+        else:
+            txt = ""
+        self.buf.handler_block_by_func(self._on_text_changed)
+        self.buf.set_text(txt)
+        self.buf.handler_unblock_by_func(self._on_text_changed)
+        self.stat_lbl.set_text("Сохранено")
+
+    def _on_text_changed(self, _buf):
+        self.stat_lbl.set_text("Изменено...")
+        if self._save_tid:
+            GLib.source_remove(self._save_tid)
+        self._save_tid = GLib.timeout_add(400, self._flush_save)
+
+    def _flush_save(self):
+        self._save_tid = None
+        s, e = self.buf.get_bounds()
+        txt = self.buf.get_text(s, e, True)
+        os.makedirs(os.path.dirname(self.current_path), exist_ok=True)
+        with open(self.current_path, "w", encoding="utf-8") as f:
+            f.write(txt)
+        self.stat_lbl.set_text("Сохранено")
+        return False
+
+    def _new_note(self, _b):
+        name = f"Заметка {datetime.datetime.now():%Y-%m-%d %H-%M-%S}"
+        path = os.path.join(NOTES_DIR, f"{name}.txt")
+        with open(path, "w", encoding="utf-8"):
+            pass
+        self._reload_list()
+        self._load_file(path, name)
+
+    def _delete_note(self, _b):
+        if self.current_path == QUICK_FILE:
+            self.buf.set_text("")
+            self._flush_save()
+            return
+        if os.path.isfile(self.current_path):
+            os.remove(self.current_path)
+        self._reload_list()
+        self._load_file(QUICK_FILE, "Главная заметка (Виджет)")
+
+if __name__ == "__main__":
+    w = CreamNotes()
+    w.connect("destroy", Gtk.main_quit)
+    w.show_all()
+    Gtk.main()

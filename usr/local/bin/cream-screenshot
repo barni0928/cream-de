@@ -1,0 +1,169 @@
+#!/usr/bin/env python3
+import datetime, os, shutil, subprocess, sys, cairo, gi
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gtk, Gdk, GdkPixbuf, GLib
+
+sys.path.insert(0, "/usr/lib/cream-suite")
+from cream_theme import apply_cream_style
+
+SAVE_DIR = os.path.expanduser("~/Pictures/Screenshots")
+
+def capture_root():
+    root = Gdk.get_default_root_window()
+    return Gdk.pixbuf_get_from_window(root, 0, 0, root.get_width(), root.get_height()) if root else None
+
+class AreaOverlay(Gtk.Window):
+    def __init__(self, pb, on_done):
+        super().__init__(type=Gtk.WindowType.POPUP)
+        self.pb, self.on_done = pb, on_done
+        self.p0 = self.p1 = None
+        self.set_decorated(False)
+        self.set_keep_above(True)
+        self.set_app_paintable(True)
+        w, h = pb.get_width(), pb.get_height()
+        self.set_default_size(w, h)
+        self.resize(w, h)
+        self.move(0, 0)
+        self.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.BUTTON_RELEASE_MASK | Gdk.EventMask.POINTER_MOTION_MASK | Gdk.EventMask.KEY_PRESS_MASK)
+        self.connect("draw", self.on_draw)
+        self.connect("button-press-event", self.on_press)
+        self.connect("motion-notify-event", self.on_motion)
+        self.connect("button-release-event", self.on_release)
+        self.connect("key-press-event", lambda _w, e: (self.destroy(), self.on_done(None), True)[2] if e.keyval == Gdk.KEY_Escape else False)
+        self.connect("realize", lambda _w: (self.get_window().set_cursor(Gdk.Cursor.new_from_name(self.get_display(), "crosshair")), self.grab_focus()))
+
+    def _rect(self):
+        if not self.p0 or not self.p1: return None
+        return int(min(self.p0[0], self.p1[0])), int(min(self.p0[1], self.p1[1])), int(abs(self.p1[0]-self.p0[0])), int(abs(self.p1[1]-self.p0[1]))
+
+    def on_draw(self, _w, cr):
+        Gdk.cairo_set_source_pixbuf(cr, self.pb, 0, 0)
+        cr.paint()
+        cr.set_source_rgba(0.08, 0.05, 0.03, 0.48)
+        cr.paint()
+        r = self._rect()
+        if r and r[2] > 2 and r[3] > 2:
+            rx, ry, rw, rh = r
+            cr.save(); cr.rectangle(rx, ry, rw, rh); cr.clip()
+            Gdk.cairo_set_source_pixbuf(cr, self.pb, 0, 0); cr.paint(); cr.restore()
+            cr.set_source_rgb(0.87, 0.61, 0.31); cr.set_line_width(2.0)
+            cr.rectangle(rx+1, ry+1, max(1, rw-2), max(1, rh-2)); cr.stroke()
+            lbl = f"{rw} × {rh}"
+            cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD); cr.set_font_size(13)
+            ext = cr.text_extents(lbl)
+            by = max(4, ry - 26)
+            cr.set_source_rgba(0.18, 0.11, 0.05, 0.88); cr.rectangle(rx, by, ext.width + 16, 22); cr.fill()
+            cr.set_source_rgb(1.0, 0.98, 0.94); cr.move_to(rx + 8, by + 16); cr.show_text(lbl)
+        return False
+
+    def on_press(self, _w, ev):
+        if ev.button == 1: self.p0 = self.p1 = (ev.x, ev.y); self.queue_draw(); return True
+        if ev.button == 3: self.destroy(); self.on_done(None); return True
+        return False
+
+    def on_motion(self, _w, ev):
+        if self.p0: self.p1 = (ev.x, ev.y); self.queue_draw(); return True
+        return False
+
+    def on_release(self, _w, ev):
+        if ev.button == 1 and self.p0:
+            self.p1 = (ev.x, ev.y)
+            r = self._rect()
+            self.destroy()
+            if r and r[2] >= 4 and r[3] >= 4:
+                rx = max(0, min(r[0], self.pb.get_width()-1))
+                ry = max(0, min(r[1], self.pb.get_height()-1))
+                rw = min(r[2], self.pb.get_width()-rx)
+                rh = min(r[3], self.pb.get_height()-ry)
+                self.on_done(self.pb.new_subpixbuf(rx, ry, rw, rh))
+            else:
+                self.on_done(None)
+            return True
+        return False
+
+class CreamScreenshotWindow(Gtk.Window):
+    def __init__(self):
+        super().__init__(title="Cream Screenshot — Снимки экрана")
+        self.set_default_size(680, 500)
+        self.set_icon_name("applets-screenshooter")
+        apply_cream_style(self)
+        os.makedirs(SAVE_DIR, exist_ok=True)
+        self.cur_pb = None
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        root.set_border_width(12)
+        self.add(root)
+
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        hdr.get_style_context().add_class("cream-header-card")
+        t = Gtk.Label(label="📷 Cream Screenshot", xalign=0)
+        t.get_style_context().add_class("cream-title")
+        hdr.pack_start(t, True, True, 0)
+
+        for lbl, acc, m in [("✂ Выбрать область", True, "area"), ("🖥 Весь экран", False, "full"), ("⏱ Задержка 3 сек", False, "delay")]:
+            b = Gtk.Button(label=lbl)
+            b.get_style_context().add_class("cream-btn")
+            if acc: b.get_style_context().add_class("accent")
+            b.connect("clicked", lambda _b, mode=m: self.start_capture(mode))
+            hdr.pack_end(b, False, False, 0)
+        root.pack_start(hdr, False, False, 0)
+
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        card.get_style_context().add_class("cream-card")
+        self.preview = Gtk.Image()
+        self.preview.set_size_request(-1, 290)
+        card.pack_start(self.preview, True, True, 0)
+        self.status_lbl = Gtk.Label(label="Выберите режим съёмки выше (область экрана или весь экран)", xalign=0)
+        self.status_lbl.get_style_context().add_class("cream-subtitle")
+        card.pack_start(self.status_lbl, False, False, 0)
+
+        act = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        cb = Gtk.Button(label="📋 Копировать в буфер"); cb.get_style_context().add_class("cream-btn"); cb.connect("clicked", self.on_copy)
+        sb = Gtk.Button(label="💾 Сохранить в PNG"); sb.get_style_context().add_class("cream-btn"); sb.get_style_context().add_class("accent"); sb.connect("clicked", self.on_save)
+        ob = Gtk.Button(label="📁 Открыть папку"); ob.get_style_context().add_class("cream-btn"); ob.connect("clicked", lambda _b: subprocess.Popen(["cream-files" if shutil.which("cream-files") else "xdg-open", SAVE_DIR]))
+        act.pack_start(cb, False, False, 0); act.pack_start(sb, False, False, 0); act.pack_end(ob, False, False, 0)
+        card.pack_end(act, False, False, 0)
+        root.pack_start(card, True, True, 0)
+
+    def start_capture(self, mode):
+        self.hide()
+        while Gtk.events_pending(): Gtk.main_iteration()
+        GLib.timeout_add(3000 if mode == "delay" else 220, lambda: self._do_cap(mode))
+
+    def _do_cap(self, mode):
+        pb = capture_root()
+        if not pb:
+            self.show_all(); return False
+        if mode == "area":
+            AreaOverlay(pb, self._area_done).show_all()
+        else:
+            self._apply(pb); self.show_all()
+        return False
+
+    def _area_done(self, sub):
+        if sub: self._apply(sub)
+        self.show_all(); self.present()
+
+    def _apply(self, pb):
+        self.cur_pb = pb
+        ow, oh = pb.get_width(), pb.get_height()
+        sc = min(620 / max(1, ow), 290 / max(1, oh), 1.0)
+        self.preview.set_from_pixbuf(pb.scale_simple(max(1, int(ow*sc)), max(1, int(oh*sc)), GdkPixbuf.InterpType.BILINEAR))
+        self.on_copy(None); self.on_save(None)
+
+    def on_copy(self, _b):
+        if not self.cur_pb: return
+        c = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD); c.set_image(self.cur_pb); c.store()
+
+    def on_save(self, _b):
+        if not self.cur_pb: return
+        fp = os.path.join(SAVE_DIR, f"Screenshot_{datetime.datetime.now().strftime('%Y-%m-%d_%H-%M-%S')}.png")
+        self.cur_pb.savev(fp, "png", [], [])
+        self.status_lbl.set_text(f"Сохранено и скопировано в буфер: {fp}")
+
+if __name__ == "__main__":
+    w = CreamScreenshotWindow()
+    w.connect("destroy", Gtk.main_quit)
+    w.show_all()
+    Gtk.main()

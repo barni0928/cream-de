@@ -1,0 +1,60 @@
+{
+  "wallpaper": "/home/nuha/.local/share/wallpapers/wallhaven/wallhaven_3qg523.png",
+  "grid_columns": 8,
+  "dock_autohide": true,
+  "top_autohide": true,
+  "pages": [
+    {
+      "title": "Главный экран",
+      "show_hero": false,
+      "apps": [
+        "com.google.Chrome.desktop",
+        "cream-video.desktop",
+        "cream-terminal.desktop"
+      ],
+      "widgets": []
+    },
+    {
+      "title": "Экран 2",
+      "show_hero": false,
+      "apps": [
+        "cream-archiver.desktop",
+        "mate-terminal.desktop",
+        "org.gnome.Terminal.desktop"
+      ]
+    },
+    {
+      "title": "Экран 3",
+      "show_hero": false,
+      "apps": [],
+      "widgets": []
+    }
+  ],
+  "dock": [
+    "debian-store.desktop",
+    "game-vault.desktop",
+    "cream-weather.desktop",
+    "cream-terminal.desktop",
+    "cream-settings.desktop",
+    "com.google.Chrome.desktop",
+    "cream-files.desktop",
+    "cream-video.desktop",
+    "org.gnome.Terminal.desktop",
+    "cream-devtools.desktop"
+  ],
+  "topbar_items": [
+    "apps_menu_btn",
+    "clock",
+    "page_title",
+    "page_switcher",
+    "search",
+    "sys_stats",
+    "net_chip",
+    "kblayout",
+    "volume",
+    "wallpaper_btn",
+    "edit_mode",
+    "power",
+    "disk_chip"
+  ]
+}

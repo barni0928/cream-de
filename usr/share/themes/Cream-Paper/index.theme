@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=X-GNOME-Metatheme
+Name=Cream-Paper
+Comment=Warm skeuomorphic Cream-Paper theme
+Encoding=UTF-8
+[X-GNOME-Metatheme]
+GtkTheme=Cream-Paper
+MetacityTheme=Cream-Paper
+IconTheme=Cream-Paper
+CursorTheme=Adwaita

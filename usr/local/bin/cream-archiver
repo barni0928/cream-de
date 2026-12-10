@@ -1,0 +1,201 @@
+#!/usr/bin/env python3
+import os
+import shutil
+import sys
+import tarfile
+import zipfile
+import gi
+
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk
+
+sys.path.insert(0, "/usr/lib/cream-suite")
+try:
+    from cream_theme import apply_cream_style
+except Exception:
+    def apply_cream_style(_w):
+        pass
+
+
+def _safe_extract_dir(archive_path, dest_dir):
+    dest_real = os.path.realpath(dest_dir)
+    os.makedirs(dest_real, exist_ok=True)
+    def _chk(name):
+        if not name or os.path.isabs(name):
+            raise ValueError(f"Bad path: {name!r}")
+        t = os.path.realpath(os.path.join(dest_real, name))
+        if t != dest_real and not t.startswith(dest_real + os.sep):
+            raise ValueError(f"Escape path: {name!r}")
+        return t
+    if zipfile.is_zipfile(archive_path):
+        with zipfile.ZipFile(archive_path, "r") as zf:
+            for info in zf.infolist():
+                t = _chk(info.filename)
+                if info.is_dir():
+                    os.makedirs(t, exist_ok=True)
+                else:
+                    os.makedirs(os.path.dirname(t), exist_ok=True)
+                    with zf.open(info, "r") as src_f, open(t, "wb") as dst_f:
+                        shutil.copyfileobj(src_f, dst_f)
+        return
+    if tarfile.is_tarfile(archive_path):
+        with tarfile.open(archive_path, "r:*") as tf:
+            for m in tf.getmembers():
+                _chk(m.name)
+            try:
+                tf.extractall(dest_real, filter="data")
+            except TypeError:
+                tf.extractall(dest_real)
+        return
+    raise ValueError("Unsupported archive")
+
+class CreamArchiverWindow(Gtk.Window):
+    def __init__(self, target_paths=None, mode="open"):
+        super().__init__(title="Cream Archiver — Архиватор")
+        self.set_default_size(760, 500)
+        self.set_icon_name("package-x-generic")
+        apply_cream_style(self)
+        self.current_archive = None
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        root.set_border_width(12)
+        self.add(root)
+
+        bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        bar.get_style_context().add_class("cream-header-card")
+
+        b_open = Gtk.Button(label="📂 Открыть архив")
+        b_open.get_style_context().add_class("cream-btn")
+        b_open.connect("clicked", self._on_open_dialog)
+
+        b_create = Gtk.Button(label="🗜 Создать ZIP")
+        b_create.get_style_context().add_class("cream-btn")
+        b_create.get_style_context().add_class("accent")
+        b_create.connect("clicked", self._on_create_dialog)
+
+        b_extract = Gtk.Button(label="📤 Распаковать всё")
+        b_extract.get_style_context().add_class("cream-btn")
+        b_extract.connect("clicked", self._on_extract_dialog)
+
+        self.info_lbl = Gtk.Label(label="Выберите архив или создайте новый ZIP", xalign=1)
+        self.info_lbl.get_style_context().add_class("cream-subtitle")
+
+        bar.pack_start(b_open, False, False, 0)
+        bar.pack_start(b_create, False, False, 0)
+        bar.pack_start(b_extract, False, False, 0)
+        bar.pack_start(self.info_lbl, True, True, 8)
+        root.pack_start(bar, False, False, 0)
+
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        card.get_style_context().add_class("cream-card")
+
+        self.store = Gtk.ListStore(str, str)
+        self.tree = Gtk.TreeView(model=self.store)
+        c1 = Gtk.TreeViewColumn("Файл в архиве", Gtk.CellRendererText(), text=0)
+        c1.set_expand(True)
+        c2 = Gtk.TreeViewColumn("Размер", Gtk.CellRendererText(), text=1)
+        self.tree.append_column(c1)
+        self.tree.append_column(c2)
+
+        sc = Gtk.ScrolledWindow()
+        sc.add(self.tree)
+        card.pack_start(sc, True, True, 0)
+        root.pack_start(card, True, True, 0)
+
+        if target_paths:
+            if mode == "compress":
+                self.compress_paths(target_paths)
+            elif len(target_paths) == 1 and os.path.isfile(target_paths[0]):
+                if mode == "extract_here":
+                    self.extract_archive(target_paths[0], os.path.dirname(os.path.abspath(target_paths[0])))
+                self.load_archive(target_paths[0])
+
+    def load_archive(self, path):
+        self.store.clear()
+        self.current_archive = path
+        try:
+            if zipfile.is_zipfile(path):
+                with zipfile.ZipFile(path, "r") as zf:
+                    for info in zf.infolist():
+                        self.store.append([info.filename, f"{info.file_size} Б"])
+            elif tarfile.is_tarfile(path):
+                with tarfile.open(path, "r:*") as tf:
+                    for m in tf.getmembers():
+                        self.store.append([m.name, f"{m.size} Б"])
+            else:
+                self.info_lbl.set_text("Неподдерживаемый формат архива")
+                return
+            self.info_lbl.set_text(f"{os.path.basename(path)} ({len(self.store)} объектов)")
+        except Exception as exc:
+            self.info_lbl.set_text(f"Ошибка: {exc}")
+
+    def compress_paths(self, paths):
+        valid = [os.path.abspath(p) for p in paths if os.path.exists(p)]
+        if not valid:
+            return
+        base_dir = os.path.dirname(valid[0])
+        base_name = os.path.basename(valid[0]) if len(valid) == 1 else "archive"
+        out_zip = os.path.join(base_dir, f"{base_name}.zip")
+        idx = 1
+        while os.path.exists(out_zip):
+            out_zip = os.path.join(base_dir, f"{base_name}_{idx}.zip")
+            idx += 1
+        try:
+            with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                for p in valid:
+                    if os.path.isdir(p):
+                        root_parent = os.path.dirname(p)
+                        for r, _dirs, files in os.walk(p):
+                            for fn in files:
+                                fp = os.path.join(r, fn)
+                                zf.write(fp, os.path.relpath(fp, root_parent))
+                    else:
+                        zf.write(p, os.path.basename(p))
+            self.load_archive(out_zip)
+            self.info_lbl.set_text(f"Создан: {os.path.basename(out_zip)}")
+        except Exception as exc:
+            self.info_lbl.set_text(f"Ошибка сжатия: {exc}")
+
+    def extract_archive(self, arch_path, dest_dir):
+        try:
+            os.makedirs(dest_dir, exist_ok=True)
+            _safe_extract_dir(arch_path, dest_dir)
+            self.info_lbl.set_text(f"Распаковано в: {dest_dir}")
+        except Exception as exc:
+            self.info_lbl.set_text(f"Ошибка распаковки: {exc}")
+
+    def _on_open_dialog(self, _b):
+        dlg = Gtk.FileChooserDialog(title="Открыть архив", transient_for=self, action=Gtk.FileChooserAction.OPEN)
+        dlg.add_buttons("Отмена", Gtk.ResponseType.CANCEL, "Открыть", Gtk.ResponseType.OK)
+        if dlg.run() == Gtk.ResponseType.OK:
+            self.load_archive(dlg.get_filename())
+        dlg.destroy()
+
+    def _on_create_dialog(self, _b):
+        dlg = Gtk.FileChooserDialog(title="Выберите файлы или папки для ZIP", transient_for=self, action=Gtk.FileChooserAction.OPEN)
+        dlg.set_select_multiple(True)
+        dlg.add_buttons("Отмена", Gtk.ResponseType.CANCEL, "Сжать в ZIP", Gtk.ResponseType.OK)
+        if dlg.run() == Gtk.ResponseType.OK:
+            self.compress_paths(dlg.get_filenames())
+        dlg.destroy()
+
+    def _on_extract_dialog(self, _b):
+        if not self.current_archive:
+            return
+        dlg = Gtk.FileChooserDialog(title="Куда распаковать", transient_for=self, action=Gtk.FileChooserAction.SELECT_FOLDER)
+        dlg.add_buttons("Отмена", Gtk.ResponseType.CANCEL, "Распаковать", Gtk.ResponseType.OK)
+        if dlg.run() == Gtk.ResponseType.OK:
+            self.extract_archive(self.current_archive, dlg.get_filename())
+        dlg.destroy()
+
+
+if __name__ == "__main__":
+    mode = "open"
+    args = sys.argv[1:]
+    if args and args[0] in ("--compress", "--extract-here"):
+        mode = args[0].lstrip("-").replace("-", "_")
+        args = args[1:]
+    win = CreamArchiverWindow(target_paths=args, mode=mode)
+    win.connect("destroy", Gtk.main_quit)
+    win.show_all()
+    Gtk.main()

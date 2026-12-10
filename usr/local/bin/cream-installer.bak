@@ -1,0 +1,71 @@
+#!/usr/bin/env python3
+import os
+import glob
+import shutil
+import subprocess
+from pathlib import Path
+
+SEARCH_DEB_DIRS = [
+"/run/live/medium/pool/main",
+"/run/live/medium/packages",
+"/cdrom/pool/main",
+"/cdrom/packages",
+"/opt/soda-packages",
+"/var/cache/soda-packages",
+]
+
+def find_shell_deb() -> str | None:
+"""Находит актуальный .deb-пакет tablet-bevel-desktop на носителе или в кэше."""
+env_path = os.environ.get("SHELL_DEB_PATH")
+if env_path and os.path.isfile(env_path):
+return env_path
+
+for directory in SEARCH_DEB_DIRS:
+    if not os.path.isdir(directory):
+        continue
+    matches = sorted(
+        glob.glob(os.path.join(directory, "tablet-bevel-desktop_*.deb")),
+        reverse=True,
+    )
+    if matches:
+        return matches[0]
+
+return None
+def install_desktop_shell(target_root: str = "/target"):
+"""Устанавливает tablet-bevel-desktop в целевую систему после debootstrap."""
+deb_path = find_shell_deb()
+target_tmp = os.path.join(target_root, "tmp")
+os.makedirs(target_tmp, exist_ok=True)
+
+if deb_path:
+    deb_name = os.path.basename(deb_path)
+    dest_deb = os.path.join(target_tmp, deb_name)
+    shutil.copy2(deb_path, dest_deb)
+    try:
+        subprocess.run(
+            ["chroot", target_root, "apt-get", "update"],
+            check=True,
+        )
+        subprocess.run(
+            ["chroot", target_root, "apt-get", "install", "-y", f"/tmp/{deb_name}"],
+            check=True,
+        )
+    finally:
+        if os.path.exists(dest_deb):
+            os.remove(dest_deb)
+else:
+    print(
+        "[cream-installer] Локальный .deb не найден, пробуем установку из репозитория...",
+        flush=True,
+    )
+    subprocess.run(
+        ["chroot", target_root, "apt-get", "update"],
+        check=True,
+    )
+    subprocess.run(
+        ["chroot", target_root, "apt-get", "install", "-y", "tablet-bevel-desktop"],
+        check=True,
+    )
+if name == "main":
+target = os.environ.get("TARGET_ROOT", "/target")
+install_desktop_shell(target)

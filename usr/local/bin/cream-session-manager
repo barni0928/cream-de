@@ -1,0 +1,114 @@
+#!/usr/bin/env python3
+import os
+import subprocess
+import gi
+
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk, Gdk
+
+CSS = """
+window, .background {
+    background-color: #f4efe6;
+    color: #2c241b;
+    font-family: "Noto Sans", "DejaVu Sans", sans-serif;
+}
+.card {
+    background-color: #fbf8f2;
+    border: 1px solid #d5c7b2;
+    border-radius: 18px;
+    padding: 24px;
+    box-shadow: inset 0 1px 0 rgba(255,255,255,0.9), 0 8px 24px rgba(45,32,20,0.18);
+}
+.title {
+    font-size: 20px;
+    font-weight: bold;
+    color: #2c241b;
+}
+button.action-tile {
+    background-image: linear-gradient(to bottom, #fdfbf7, #ebe2d3);
+    border: 1px solid #c7b8a1;
+    border-radius: 14px;
+    padding: 16px 12px;
+    font-size: 14px;
+    font-weight: bold;
+    color: #2c241b;
+}
+button.action-tile:hover {
+    background-image: linear-gradient(to bottom, #ffffff, #f3ece0);
+    border-color: #b58456;
+}
+"""
+
+class CreamSessionManager(Gtk.Window):
+    def __init__(self):
+        super().__init__(title="Управление сессией")
+        self.set_decorated(False)
+        self.set_position(Gtk.WindowPosition.CENTER)
+        self.set_keep_above(True)
+        self.set_default_size(540, 290)
+
+        prov = Gtk.CssProvider()
+        prov.load_from_data(CSS.encode("utf-8"))
+        Gtk.StyleContext.add_provider_for_screen(
+            Gdk.Screen.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+
+        self.connect("key-press-event", self.on_key)
+
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
+        outer.get_style_context().add_class("card")
+        self.add(outer)
+
+        user = os.environ.get("USER", "user")
+        lbl = Gtk.Label(label=f"Сессия пользователя: {user}")
+        lbl.get_style_context().add_class("title")
+        outer.pack_start(lbl, False, False, 0)
+
+        grid = Gtk.Grid(column_spacing=12, row_spacing=12)
+        grid.set_column_homogeneous(True)
+        actions = [
+            ("🔒  Заблокировать", self.do_lock),
+            ("🚪  Выйти из сессии", self.do_logout),
+            ("🔄  Перезагрузить", self.do_reboot),
+            ("⏻  Выключить ПК", self.do_poweroff),
+        ]
+        for idx, (text, cb) in enumerate(actions):
+            btn = Gtk.Button(label=text)
+            btn.get_style_context().add_class("action-tile")
+            btn.connect("clicked", lambda _b, fn=cb: fn())
+            grid.attach(btn, idx % 2, idx // 2, 1, 1)
+        outer.pack_start(grid, True, True, 0)
+
+        cancel_btn = Gtk.Button(label="Отмена (Esc)")
+        cancel_btn.connect("clicked", lambda *_: Gtk.main_quit())
+        outer.pack_end(cancel_btn, False, False, 0)
+
+    def on_key(self, _w, ev):
+        if ev.keyval == Gdk.KEY_Escape:
+            Gtk.main_quit()
+
+    def do_lock(self):
+        for locker in ("dm-tool lock", "xdg-screensaver lock", "xscreensaver-command -lock"):
+            if subprocess.run(["sh", "-c", f"command -v {locker.split()[0]}"], capture_output=True).returncode == 0:
+                subprocess.Popen(locker.split())
+                break
+        Gtk.main_quit()
+
+    def do_logout(self):
+        subprocess.Popen(["openbox", "--exit"])
+        Gtk.main_quit()
+
+    def do_reboot(self):
+        subprocess.Popen(["systemctl", "reboot"])
+        Gtk.main_quit()
+
+    def do_poweroff(self):
+        subprocess.Popen(["systemctl", "poweroff"])
+        Gtk.main_quit()
+
+
+if __name__ == "__main__":
+    w = CreamSessionManager()
+    w.connect("destroy", Gtk.main_quit)
+    w.show_all()
+    Gtk.main()

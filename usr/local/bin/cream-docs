@@ -1,0 +1,156 @@
+#!/usr/bin/env python3
+import os
+import re
+import shutil
+import subprocess
+import sys
+import zipfile
+import xml.etree.ElementTree as ET
+
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk, Gdk, Pango
+
+CSS = """
+window, .main-bg {
+    background-color: #f7f3eb;
+    color: #24201b;
+}
+headerbar {
+    background-image: none;
+    background-color: #efe9dc;
+    border-bottom: 1px solid #d8cfc0;
+}
+textview, textview text {
+    background-color: #fffdf9;
+    color: #24201b;
+    font-family: "Inter", "Georgia", serif;
+    font-size: 14px;
+}
+button {
+    background-image: none;
+    background-color: #f3ede0;
+    color: #24201b;
+    border: 1px solid #cfc4b0;
+    border-radius: 6px;
+}
+button:hover {
+    border-color: #b86b35;
+    background-color: #e8dec9;
+}
+"""
+
+
+def extract_docx_text(path):
+    paragraphs = []
+    with zipfile.ZipFile(path, "r") as zf:
+        if "word/document.xml" not in zf.namelist():
+            return "Некорректный архив DOCX: отсутствует word/document.xml"
+        xml_bytes = zf.read("word/document.xml")
+    root = ET.fromstring(xml_bytes)
+    for p in root.iter():
+        if p.tag.endswith("}p"):
+            texts = [t.text for t in p.iter() if t.tag.endswith("}t") and t.text]
+            if texts:
+                paragraphs.append("".join(texts))
+    return "\n\n".join(paragraphs) if paragraphs else "(Документ пуст)"
+
+
+def extract_pdf_text(path):
+    if shutil.which("pdftotext"):
+        res = subprocess.run(["pdftotext", "-layout", path, "-"], capture_output=True, text=True, timeout=20)
+        if res.returncode == 0 and res.stdout.strip():
+            return res.stdout
+    try:
+        import pypdf
+        reader = pypdf.PdfReader(path)
+        return "\n\n".join((page.extract_text() or "") for page in reader.pages)
+    except Exception:
+        pass
+    try:
+        import fitz
+        doc = fitz.open(path)
+        return "\n\n".join(page.get_text() for page in doc)
+    except Exception:
+        pass
+    return "Для чтения PDF установите пакет poppler-utils (sudo apt install poppler-utils)."
+
+
+class CreamDocsWindow(Gtk.Window):
+    def __init__(self, filepath=None):
+        super().__init__(title="Cream Docs — PDF / DOCX / TXT / MD")
+        self.set_default_size(860, 680)
+        self.set_position(Gtk.WindowPosition.CENTER)
+
+        provider = Gtk.CssProvider()
+        provider.load_from_data(CSS.encode("utf-8"))
+        Gtk.StyleContext.add_provider_for_screen(
+            Gdk.Screen.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_USER
+        )
+
+        hb = Gtk.HeaderBar()
+        hb.set_show_close_button(True)
+        hb.props.title = "Cream Docs"
+        self.set_titlebar(hb)
+        self.hb = hb
+
+        open_btn = Gtk.Button(label="Открыть файл")
+        open_btn.connect("clicked", self.on_open_clicked)
+        hb.pack_start(open_btn)
+
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+        self.add(scroll)
+
+        self.tv = Gtk.TextView()
+        self.tv.set_editable(False)
+        self.tv.set_cursor_visible(False)
+        self.tv.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        self.tv.set_left_margin(28)
+        self.tv.set_right_margin(28)
+        self.tv.set_top_margin(24)
+        self.tv.set_bottom_margin(24)
+        scroll.add(self.tv)
+
+        if filepath and os.path.exists(filepath):
+            self.load_file(filepath)
+        else:
+            self.tv.get_buffer().set_text("Откройте файл формата PDF, DOCX, TXT, MD или LOG.")
+
+    def on_open_clicked(self, _btn):
+        dlg = Gtk.FileChooserDialog(
+            title="Выберите документ",
+            parent=self,
+            action=Gtk.FileChooserAction.OPEN,
+        )
+        dlg.add_buttons(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL, Gtk.STOCK_OPEN, Gtk.ResponseType.OK)
+        flt = Gtk.FileFilter()
+        flt.set_name("Документы (PDF, DOCX, TXT, MD)")
+        for pat in ("*.pdf", "*.PDF", "*.docx", "*.DOCX", "*.txt", "*.md", "*.log", "*.rst"):
+            flt.add_pattern(pat)
+        dlg.add_filter(flt)
+        if dlg.run() == Gtk.ResponseType.OK:
+            self.load_file(dlg.get_filename())
+        dlg.destroy()
+
+    def load_file(self, path):
+        self.hb.props.subtitle = os.path.basename(path)
+        ext = os.path.splitext(path)[1].lower()
+        try:
+            if ext == ".pdf":
+                text = extract_pdf_text(path)
+            elif ext == ".docx":
+                text = extract_docx_text(path)
+            else:
+                with open(path, "r", encoding="utf-8", errors="replace") as f:
+                    text = f.read()
+        except Exception as exc:
+            text = f"Ошибка чтения файла {path}:\n{exc}"
+        self.tv.get_buffer().set_text(text)
+
+
+if __name__ == "__main__":
+    win = CreamDocsWindow(sys.argv[1] if len(sys.argv) > 1 else None)
+    win.connect("destroy", Gtk.main_quit)
+    win.show_all()
+    Gtk.main()
